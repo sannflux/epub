@@ -5,6 +5,10 @@ Deps: pip install streamlit pymupdf ebooklib
 
 Works on text-based PDFs. Scanned PDFs (images of pages) have no text to
 extract and would need OCR first.
+
+v2: auto-removes running headers/footers/watermarks (lines repeated at the
+top or bottom of many pages), optional "remove lines containing" phrases,
+skip chapters by title, and a proper cover.
 """
 import io
 import re
@@ -19,6 +23,20 @@ from ebooklib import epub
 TERMINAL = tuple('.!?:;"\'”’»)…]')
 MEDIA = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
          "gif": "image/gif", "webp": "image/webp"}
+EDGE = 0.15  # top/bottom 15% of a page counts as header/footer zone
+
+
+def norm(t):
+    """Normalise a line so 'Page 51 X' and 'Page 52 X' compare equal."""
+    return re.sub(r"\d+", "#", t.strip().lower())
+
+
+def line_text(ln):
+    return "".join(sp["text"] for sp in ln["spans"]).strip()
+
+
+def in_edge(ln, page_h):
+    return ln["bbox"][3] < page_h * EDGE or ln["bbox"][1] > page_h * (1 - EDGE)
 
 
 def body_font_size(doc, sample_pages=30):
@@ -34,30 +52,59 @@ def body_font_size(doc, sample_pages=30):
     return counts.most_common(1)[0][0] if counts else 11.0
 
 
-def block_text(block):
-    parts = []
+def find_repeated_lines(doc, strip_nums, min_frac=0.2):
+    """Lines that sit in the header/footer zone on many pages (watermarks,
+    running titles, page numbers). Returned as normalised strings."""
+    n = len(doc)
+    counts = Counter()
+    for page in doc:
+        h = page.rect.height
+        seen = set()
+        for b in page.get_text("dict")["blocks"]:
+            if b.get("type") != 0:
+                continue
+            for ln in b["lines"]:
+                t = line_text(ln)
+                if t and len(t) <= 120 and in_edge(ln, h):
+                    # same text AND same vertical spot = real header/footer;
+                    # a body line that merely repeats won't sit still
+                    seen.add((norm(t), int(ln["bbox"][1] / h * 25)))
+        counts.update(seen)
+    need = max(3, int(n * min_frac))
+    junk = {k[0] for k, c in counts.items() if c >= need}
+    if not strip_nums:
+        junk -= {"#", "page #"}
+    return junk
+
+
+def clean_block(block, page_h, junk, extra):
+    """Return (text, max_font_size) for a text block, minus junk lines."""
+    parts, sizes = [], []
     for ln in block["lines"]:
-        t = "".join(sp["text"] for sp in ln["spans"]).strip()
+        t = line_text(ln)
         if not t:
             continue
+        if in_edge(ln, page_h) and norm(t) in junk:
+            continue
+        low = t.lower()
+        if any(x in low for x in extra):
+            continue
+        sizes += [sp["size"] for sp in ln["spans"] if sp["text"].strip()]
         if parts and parts[-1].endswith("-") and t[:1].islower():
             parts[-1] = parts[-1][:-1] + t  # de-hyphenate
         else:
             parts.append(t)
-    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+    text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+    return text, (max(sizes) if sizes else 0)
 
 
-def block_size(block):
-    sizes = [sp["size"] for ln in block["lines"] for sp in ln["spans"]
-             if sp["text"].strip()]
-    return max(sizes) if sizes else 0
-
-
-def pages_to_items(doc, start, end, body, images, use_images, strip_nums):
+def pages_to_items(doc, start, end, body, images, use_images, strip_nums,
+                   junk, extra):
     """Return list of (kind, content) for pages [start, end)."""
     items = []
     for pno in range(start, end):
         page = doc[pno]
+        h = page.rect.height
         for b in page.get_text("dict", sort=True)["blocks"]:
             if b["type"] == 1 and use_images:
                 if b["width"] < 60 or b["height"] < 60:
@@ -69,12 +116,11 @@ def pages_to_items(doc, start, end, body, images, use_images, strip_nums):
                 images.append((name, b["image"], MEDIA[ext]))
                 items.append(("img", name))
             elif b["type"] == 0:
-                text = block_text(b)
+                text, size = clean_block(b, h, junk, extra)
                 if not text:
                     continue
                 if strip_nums and re.fullmatch(r"(page\s*)?\d{1,4}", text, re.I):
                     continue  # bare page numbers
-                size = block_size(b)
                 if size >= body * 1.6 and len(text) < 150:
                     items.append(("h1", text))
                 elif size >= body * 1.25 and len(text) < 150:
@@ -119,13 +165,21 @@ def plan_chapters(doc, use_toc, pages_per_chapter):
     return plan, False
 
 
+def parse_terms(s):
+    return [x.strip().lower() for x in (s or "").split(",") if x.strip()]
+
+
 def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
-            use_images, make_cover, strip_nums, progress=None):
+            use_images, make_cover, strip_nums, auto_junk, extra_terms,
+            skip_terms, progress=None):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     if doc.needs_pass:
         raise ValueError("PDF is password protected.")
 
     body = body_font_size(doc)
+    junk = find_repeated_lines(doc, strip_nums) if auto_junk else set()
+    extra = parse_terms(extra_terms)
+    skip = parse_terms(skip_terms)
     plan, from_toc = plan_chapters(doc, use_toc, pages_per_chapter)
 
     book = epub.EpubBook()
@@ -138,10 +192,18 @@ def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
     if make_cover and len(doc):
         pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.5, 1.5))
         book.set_cover("cover.png", pix.tobytes("png"))
+        # page 1 is now the cover; keep it out of the body to avoid a duplicate
+        first_title, first_s, first_e = plan[0]
+        if first_s == 0:
+            plan = ([(first_title, 1, first_e)] if first_e > 1 else []) + plan[1:]
+
+    skipped = [p[0] for p in plan if any(t in p[0].lower() for t in skip)]
+    plan = [p for p in plan if p[0] not in skipped]
 
     images, chapters, total_chars = [], [], 0
     for i, (ctitle, s, e) in enumerate(plan, 1):
-        items = pages_to_items(doc, s, e, body, images, use_images, strip_nums)
+        items = pages_to_items(doc, s, e, body, images, use_images, strip_nums,
+                               junk, extra)
         total_chars += sum(len(v) for k, v in items if k != "img")
         # use the TOC title as heading unless the text already starts with it
         head = ""
@@ -167,7 +229,8 @@ def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
     buf = io.BytesIO()
     epub.write_epub(buf, book)
     stats = {"pages": len(doc), "chapters": len(chapters), "images": len(images),
-             "chars": total_chars, "from_toc": from_toc}
+             "chars": total_chars, "from_toc": from_toc, "skipped": skipped,
+             "junk": sorted(junk)}
     doc.close()
     return buf.getvalue(), stats
 
@@ -197,14 +260,23 @@ def main():
         use_toc = st.checkbox("Use PDF bookmarks as chapters (if present)", True)
         ppc = st.number_input("Otherwise: pages per chapter", 1, 200, 10)
         use_images = st.checkbox("Include images", True)
-        make_cover = st.checkbox("Use first page as cover", False)
+        make_cover = st.checkbox("Use page 1 as cover (removed from body)", True)
         strip_nums = st.checkbox("Remove standalone page numbers", True)
+        auto_junk = st.checkbox(
+            "Auto-remove repeated headers/footers/watermarks", True)
+        extra_terms = st.text_input(
+            "Also remove lines containing (comma separated)", "",
+            placeholder="e.g. mp4directs, some watermark")
+        skip_terms = st.text_input(
+            "Skip chapters whose title contains (comma separated)",
+            "jnovels, newsletter")
 
     if st.button("Convert", type="primary"):
         bar = st.progress(0.0, text="Starting...")
         try:
             data, stats = convert(pdf_bytes, title, author, language, use_toc,
-                                  int(ppc), use_images, make_cover, strip_nums, bar)
+                                  int(ppc), use_images, make_cover, strip_nums,
+                                  auto_junk, extra_terms, skip_terms, bar)
         except Exception as ex:
             bar.empty()
             st.error(f"Conversion failed: {ex}")
@@ -220,6 +292,11 @@ def main():
         st.success(f"{stats['pages']} pages → {stats['chapters']} chapters, "
                    f"{stats['images']} images"
                    + (" (chapters from bookmarks)" if stats["from_toc"] else ""))
+        if stats["skipped"]:
+            st.caption("Skipped chapters: " + ", ".join(stats["skipped"]))
+        if stats["junk"]:
+            with st.expander("Removed repeated lines"):
+                st.write(stats["junk"])
         fname = re.sub(r"[^\w\- ]+", "", t).strip() or "book"
         st.download_button("⬇️ Download EPUB", data, f"{fname}.epub",
                            "application/epub+zip")

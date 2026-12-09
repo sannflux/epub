@@ -39,17 +39,51 @@ def in_edge(ln, page_h):
     return ln["bbox"][3] < page_h * EDGE or ln["bbox"][1] > page_h * (1 - EDGE)
 
 
-def body_font_size(doc, sample_pages=30):
-    """Most common font size (weighted by characters) = body text size."""
-    counts = Counter()
+def page_margin(lines):
+    """Left margin of a page = the most common line start."""
+    xs = Counter(round(ln["bbox"][0]) for ln in lines)
+    return xs.most_common(1)[0][0] if xs else 0
+
+
+def layout_info(doc, sample_pages=30):
+    """(body font size, whether paragraphs are marked by first-line indent)."""
+    sizes = Counter()
+    indented = total = 0
     for i in range(min(len(doc), sample_pages)):
+        lines = []
         for b in doc[i].get_text("dict")["blocks"]:
             if b.get("type") != 0:
                 continue
             for ln in b["lines"]:
+                if not line_text(ln):
+                    continue
+                lines.append(ln)
                 for sp in ln["spans"]:
-                    counts[round(sp["size"], 1)] += len(sp["text"].strip())
-    return counts.most_common(1)[0][0] if counts else 11.0
+                    sizes[round(sp["size"], 1)] += len(sp["text"].strip())
+        if lines:
+            m = page_margin(lines)
+            for ln in lines:
+                total += 1
+                if m + 6 < ln["bbox"][0] < m + 60:
+                    indented += 1
+    body = sizes.most_common(1)[0][0] if sizes else 11.0
+    return body, (total > 0 and indented / total > 0.04)
+
+
+def shrink_image(data, quality, max_w):
+    """Re-encode as JPEG, downscaled to max_w px wide. None on any failure."""
+    try:
+        pix = fitz.Pixmap(data)
+        if pix.alpha:
+            pix = fitz.Pixmap(pix, 0)
+        if pix.colorspace is not None and pix.colorspace.n not in (1, 3):
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+        if pix.width > max_w:
+            pix = fitz.Pixmap(pix, max_w,
+                              max(1, round(pix.height * max_w / pix.width)))
+        return pix.tobytes("jpeg", jpg_quality=quality)
+    except Exception:
+        return None
 
 
 def find_repeated_lines(doc, strip_nums, min_frac=0.2):
@@ -77,60 +111,79 @@ def find_repeated_lines(doc, strip_nums, min_frac=0.2):
     return junk
 
 
-def clean_block(block, page_h, junk, extra):
-    """Return (text, max_font_size) for a text block, minus junk lines."""
-    parts, sizes = [], []
+def clean_block(block, page_h, junk, extra, margin, indent_min):
+    """Split a text block into paragraphs, minus junk lines.
+    Returns [(text, max_font_size, starts_indented)]. When indent_min is set,
+    a line indented past the margin starts a new paragraph."""
+    paras = []
     for ln in block["lines"]:
         t = line_text(ln)
         if not t:
             continue
         if in_edge(ln, page_h) and norm(t) in junk:
             continue
-        low = t.lower()
-        if any(x in low for x in extra):
+        if any(x in t.lower() for x in extra):
             continue
-        sizes += [sp["size"] for sp in ln["spans"] if sp["text"].strip()]
-        if parts and parts[-1].endswith("-") and t[:1].islower():
-            parts[-1] = parts[-1][:-1] + t  # de-hyphenate
+        indented = indent_min is not None and ln["bbox"][0] > margin + indent_min
+        if not paras or indented:
+            paras.append({"parts": [], "sizes": [], "indented": indented})
+        cur = paras[-1]
+        cur["sizes"] += [sp["size"] for sp in ln["spans"] if sp["text"].strip()]
+        if cur["parts"] and cur["parts"][-1].endswith("-") and t[:1].islower():
+            cur["parts"][-1] = cur["parts"][-1][:-1] + t  # de-hyphenate
         else:
-            parts.append(t)
-    text = re.sub(r"\s+", " ", " ".join(parts)).strip()
-    return text, (max(sizes) if sizes else 0)
+            cur["parts"].append(t)
+    out = []
+    for p in paras:
+        text = re.sub(r"\s+", " ", " ".join(p["parts"])).strip()
+        if text:
+            out.append((text, max(p["sizes"]) if p["sizes"] else 0, p["indented"]))
+    return out
 
 
-def pages_to_items(doc, start, end, body, images, use_images, strip_nums,
-                   junk, extra):
+def pages_to_items(doc, start, end, body, indent_style, images, use_images,
+                   strip_nums, junk, extra, compress, quality, max_w):
     """Return list of (kind, content) for pages [start, end)."""
     items = []
+    indent_min = body * 0.7 if indent_style else None
     for pno in range(start, end):
         page = doc[pno]
         h = page.rect.height
-        for b in page.get_text("dict", sort=True)["blocks"]:
+        blocks = page.get_text("dict", sort=True)["blocks"]
+        margin = page_margin([ln for b in blocks if b["type"] == 0
+                              for ln in b["lines"] if line_text(ln)])
+        for b in blocks:
             if b["type"] == 1 and use_images:
                 if b["width"] < 60 or b["height"] < 60:
                     continue
                 ext = b.get("ext", "png").lower()
                 if ext not in MEDIA:
                     continue
+                data, media = b["image"], MEDIA[ext]
+                if compress:
+                    small = shrink_image(b["image"], quality, max_w)
+                    if small and len(small) < len(b["image"]):
+                        data, media, ext = small, "image/jpeg", "jpg"
                 name = f"images/img_{len(images) + 1}.{ext}"
-                images.append((name, b["image"], MEDIA[ext]))
+                images.append((name, data, media))
                 items.append(("img", name))
             elif b["type"] == 0:
-                text, size = clean_block(b, h, junk, extra)
-                if not text:
-                    continue
-                if strip_nums and re.fullmatch(r"(page\s*)?\d{1,4}", text, re.I):
-                    continue  # bare page numbers
-                if size >= body * 1.6 and len(text) < 150:
-                    items.append(("h1", text))
-                elif size >= body * 1.25 and len(text) < 150:
-                    items.append(("h2", text))
-                elif (items and items[-1][0] == "p"
-                      and not items[-1][1].endswith(TERMINAL)
-                      and text[:1].islower()):
-                    items[-1] = ("p", items[-1][1] + " " + text)  # joined across break
-                else:
-                    items.append(("p", text))
+                for text, size, indented in clean_block(
+                        b, h, junk, extra, margin, indent_min):
+                    if strip_nums and re.fullmatch(r"(page\s*)?\d{1,4}", text, re.I):
+                        continue  # bare page numbers
+                    if size >= body * 1.6 and len(text) < 150:
+                        items.append(("h1", text))
+                    elif size >= body * 1.25 and len(text) < 150:
+                        items.append(("h2", text))
+                    elif (items and items[-1][0] == "p"
+                          and not items[-1][1].endswith(TERMINAL)
+                          and ((indent_style and not indented)
+                               or (not indent_style and text[:1].islower()))):
+                        # sentence continued across a page/column break
+                        items[-1] = ("p", items[-1][1] + " " + text)
+                    else:
+                        items.append(("p", text))
     return items
 
 
@@ -171,12 +224,12 @@ def parse_terms(s):
 
 def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
             use_images, make_cover, strip_nums, auto_junk, extra_terms,
-            skip_terms, progress=None):
+            skip_terms, compress=False, quality=70, max_w=1200, progress=None):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     if doc.needs_pass:
         raise ValueError("PDF is password protected.")
 
-    body = body_font_size(doc)
+    body, indent_style = layout_info(doc)
     junk = find_repeated_lines(doc, strip_nums) if auto_junk else set()
     extra = parse_terms(extra_terms)
     skip = parse_terms(skip_terms)
@@ -191,7 +244,10 @@ def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
 
     if make_cover and len(doc):
         pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.5, 1.5))
-        book.set_cover("cover.png", pix.tobytes("png"))
+        if compress:
+            book.set_cover("cover.jpg", pix.tobytes("jpeg", jpg_quality=quality))
+        else:
+            book.set_cover("cover.png", pix.tobytes("png"))
         # page 1 is now the cover; keep it out of the body to avoid a duplicate
         first_title, first_s, first_e = plan[0]
         if first_s == 0:
@@ -202,8 +258,8 @@ def convert(pdf_bytes, title, author, language, use_toc, pages_per_chapter,
 
     images, chapters, total_chars = [], [], 0
     for i, (ctitle, s, e) in enumerate(plan, 1):
-        items = pages_to_items(doc, s, e, body, images, use_images, strip_nums,
-                               junk, extra)
+        items = pages_to_items(doc, s, e, body, indent_style, images, use_images,
+                               strip_nums, junk, extra, compress, quality, max_w)
         total_chars += sum(len(v) for k, v in items if k != "img")
         # use the TOC title as heading unless the text already starts with it
         head = ""
@@ -270,13 +326,18 @@ def main():
         skip_terms = st.text_input(
             "Skip chapters whose title contains (comma separated)",
             "jnovels, newsletter")
+        compress = st.checkbox("Compress images (smaller file)", True)
+        quality = st.slider("JPEG quality", 40, 90, 70,
+                            help="Lower = smaller file, blurrier images")
+        max_w = st.number_input("Max image width (px)", 600, 3000, 1200, step=100)
 
     if st.button("Convert", type="primary"):
         bar = st.progress(0.0, text="Starting...")
         try:
             data, stats = convert(pdf_bytes, title, author, language, use_toc,
                                   int(ppc), use_images, make_cover, strip_nums,
-                                  auto_junk, extra_terms, skip_terms, bar)
+                                  auto_junk, extra_terms, skip_terms,
+                                  compress, int(quality), int(max_w), bar)
         except Exception as ex:
             bar.empty()
             st.error(f"Conversion failed: {ex}")
@@ -290,7 +351,7 @@ def main():
             st.warning("Very little text found. This is probably a scanned PDF; "
                        "run OCR on it first (e.g. ocrmypdf), then convert.")
         st.success(f"{stats['pages']} pages → {stats['chapters']} chapters, "
-                   f"{stats['images']} images"
+                   f"{stats['images']} images, {len(data) / 1e6:.1f} MB"
                    + (" (chapters from bookmarks)" if stats["from_toc"] else ""))
         if stats["skipped"]:
             st.caption("Skipped chapters: " + ", ".join(stats["skipped"]))

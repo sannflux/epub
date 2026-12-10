@@ -1402,94 +1402,262 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
 
 
 def main():
-    st.set_page_config(page_title="PDF to EPUB", page_icon="📚")
-    st.title("📚 PDF → EPUB")
+    st.set_page_config(page_title="PDF to EPUB Converter", page_icon="📚", layout="centered")
+    st.title("📚 PDF → EPUB Converter")
+    st.write("Turn a PDF into an EPUB ebook that is easier to read on your phone or e-reader.")
+    st.caption("Most PDFs work well with the recommended settings. You can leave the advanced options alone.")
 
-    up = st.file_uploader("Upload a PDF", type=["pdf"])
+    up = st.file_uploader(
+        "1. Choose your PDF file",
+        type=["pdf"],
+        help="Choose the PDF you want to turn into an EPUB ebook.",
+    )
     if not up:
         st.session_state.pop("epub", None)
-        st.info("Works best on text-based PDFs (not scans).")
+        st.session_state.pop("epub_key", None)
+        st.info("Start by choosing a PDF file above. Text-based PDFs work best; scanned PDFs may need OCR first.")
         return
 
     pdf_bytes = up.getvalue()
     file_key = (up.name, hashlib.sha256(pdf_bytes).hexdigest())
+    file_token = file_key[1][:12]
     if st.session_state.get("epub_key") != file_key:
         st.session_state.pop("epub", None)
         st.session_state["epub_key"] = file_key
 
     try:
-        with fitz.open(stream=pdf_bytes, filetype="pdf") as d:
-            meta = d.metadata or {}
-            guessed = guess_cover_title(d, up.name.rsplit(".", 1)[0])
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            meta = doc.metadata or {}
+            guessed = guess_cover_title(doc, up.name.rsplit(".", 1)[0])
+            page_count = len(doc)
+            toc = doc.get_toc()
+            has_bookmarks = any(
+                level == 1 and 1 <= page <= page_count
+                for level, _title, page in toc
+            )
     except Exception as ex:
-        st.error(f"Can't open this PDF: {ex}")
+        st.error(f"I couldn't open this PDF: {ex}")
         return
 
-    default_title = (meta.get("title") or guessed).strip()
-    title = st.text_input("Title", default_title)
-    author = st.text_input("Author", (meta.get("author") or "").strip())
-    language = st.text_input("Language code", "en")
+    st.caption(f"**File:** {up.name}  ·  **Pages:** {page_count}  ·  **Size:** {len(pdf_bytes) / 1_000_000:.1f} MB")
 
-    with st.expander("Options", expanded=False):
-        use_toc = st.checkbox("Use PDF bookmarks as chapters (if present)", True)
-        ppc = st.number_input("Otherwise: pages per chapter", 1, 200, 10)
-        use_images = st.checkbox("Include images", True)
-        make_cover = st.checkbox("Use page 1 as cover (removed from body)", True)
-        strip_nums = st.checkbox("Remove standalone page numbers", True)
-        auto_junk = st.checkbox("Auto-remove repeated headers/footers/watermarks", True)
+    st.subheader("2. Book details")
+    detail_left, detail_right = st.columns(2)
+    with detail_left:
+        title = st.text_input(
+            "Book title",
+            (meta.get("title") or guessed).strip(),
+            key=f"book_title_{file_token}",
+            help="This title will appear in your ebook library and as the download filename.",
+        )
+    with detail_right:
+        author = st.text_input(
+            "Author (optional)",
+            (meta.get("author") or "").strip(),
+            key=f"book_author_{file_token}",
+            help="You can leave this blank if the author is unknown.",
+        )
+    language = st.text_input(
+        "Book language",
+        "en",
+        key=f"book_language_{file_token}",
+        help="Use a short language code, such as en for English or id for Indonesian.",
+    )
+
+    st.subheader("3. Choose your chapter style")
+    if has_bookmarks:
+        chapter_options = [
+            "Use the PDF's bookmarks (recommended)",
+            "Split the book every few pages",
+        ]
+        chapter_choice = st.radio(
+            "How should chapters be made?",
+            chapter_options,
+            index=0,
+            key=f"chapter_style_{file_token}",
+            help="PDF bookmarks are usually the original chapter titles. Choose page splitting if the bookmarks are missing or incorrect.",
+        )
+        use_toc = chapter_choice == chapter_options[0]
+    else:
+        st.info("No chapter bookmarks were found in this PDF, so the book will be split by page count.")
+        chapter_choice = "Split the book every few pages"
+        use_toc = False
+
+    ppc = st.number_input(
+        "Pages in each chapter",
+        min_value=1,
+        max_value=200,
+        value=10,
+        step=1,
+        disabled=use_toc,
+        key=f"pages_per_chapter_{file_token}",
+        help="Used only when splitting by page count. For example, 10 means one EPUB chapter for every 10 PDF pages.",
+    )
+
+    st.subheader("4. What should the EPUB include?")
+    image_col, cover_col = st.columns(2)
+    with image_col:
+        use_images = st.checkbox(
+            "Include pictures and diagrams",
+            value=True,
+            key=f"include_images_{file_token}",
+            help="Turn this off to make a text-only ebook.",
+        )
+    with cover_col:
+        make_cover = st.checkbox(
+            "Use the first page as the cover",
+            value=True,
+            key=f"make_cover_{file_token}",
+            help="The first PDF page becomes the ebook cover and is removed from the reading text when possible.",
+        )
+    preserve_layout = st.checkbox(
+        "Keep complex page layouts and tables",
+        value=True,
+        key=f"preserve_layout_{file_token}",
+        help="Recommended. Complex diagrams and damaged tables are kept as images; reliable tables are rebuilt as real ebook tables.",
+    )
+
+    with st.expander("Clean up page numbers, headers, and unwanted text", expanded=False):
+        st.caption("These settings help remove repeated text that appears on many PDF pages.")
+        strip_nums = st.checkbox(
+            "Remove page numbers",
+            value=True,
+            key=f"strip_numbers_{file_token}",
+            help="Removes lines that contain only a page number.",
+        )
+        auto_junk = st.checkbox(
+            "Automatically remove repeated headers and footers",
+            value=True,
+            key=f"auto_headers_{file_token}",
+            help="Can remove running titles, repeated footers, and watermarks found on many pages.",
+        )
         extra_terms = st.text_input(
-            "Also remove lines containing (comma separated)", "",
-            placeholder="e.g. mp4directs, some watermark")
+            "Other text to remove (optional)",
+            "",
+            key=f"extra_remove_{file_token}",
+            placeholder="Example: sample-site.com, draft copy",
+            help="Enter words or phrases separated by commas. Any line containing one of them will be removed.",
+        )
         skip_terms = st.text_input(
-            "Skip chapters whose title contains (comma separated)",
-            "jnovels, newsletter")
-        sort_blocks = st.checkbox(
-            "Sort text blocks by position", True,
-            help="Turn off for two-column PDFs if the reading order is wrong")
-        preserve_layout = st.checkbox(
-            "Preserve complex pages and reconstruct PDF tables", True,
-            help="Keeps complex diagrams and damaged table layouts as page images; reconstructs reliable ruled tables as EPUB tables.")
-        compress = st.checkbox("Compress images (smaller file)", True)
-        quality = st.slider("JPEG quality", 40, 90, 70,
-                            help="Lower = smaller file, blurrier images")
-        max_w = st.number_input("Max image width (px)", 600, 3000, 1200, step=100)
+            "Chapter titles to skip (optional)",
+            "",
+            key=f"skip_chapters_{file_token}",
+            placeholder="Example: newsletter, advertisements",
+            help="Enter words separated by commas. Chapters whose titles contain these words will be skipped. Leave blank to keep every chapter.",
+        )
 
-    if st.button("Convert", type="primary"):
-        bar = st.progress(0.0, text="Starting...")
+    with st.expander("Advanced settings", expanded=False):
+        st.caption("You usually do not need to change these settings.")
+        sort_blocks = st.checkbox(
+            "Read text in page position order",
+            value=True,
+            key=f"sort_blocks_{file_token}",
+            help="Usually correct. For a two-column PDF with mixed-up reading order, try turning this off.",
+        )
+        compress = st.checkbox(
+            "Make images smaller to reduce EPUB file size",
+            value=True,
+            disabled=not use_images,
+            key=f"compress_images_{file_token}",
+            help="Smaller files may have slightly lower image quality.",
+        )
+        quality = st.slider(
+            "Image quality",
+            min_value=40,
+            max_value=90,
+            value=70,
+            step=5,
+            disabled=(not use_images or not compress),
+            key=f"image_quality_{file_token}",
+            help="Higher values look clearer but make the EPUB larger. 70 is a balanced starting point.",
+        )
+        max_w = st.number_input(
+            "Maximum image width (pixels)",
+            min_value=600,
+            max_value=3000,
+            value=1200,
+            step=100,
+            disabled=not use_images,
+            key=f"max_image_width_{file_token}",
+            help="Limits the width of images saved in the EPUB. 1200 pixels is usually enough for e-readers.",
+        )
+
+    settings = (
+        file_key, title, author, language, use_toc, int(ppc), use_images,
+        make_cover, strip_nums, auto_junk, extra_terms, skip_terms,
+        compress, int(quality), int(max_w), sort_blocks, preserve_layout,
+    )
+    settings_key = hashlib.sha256(repr(settings).encode("utf-8")).hexdigest()
+
+    st.divider()
+    if st.button("✨ Convert PDF to EPUB", type="primary", use_container_width=True):
+        st.session_state.pop("epub", None)
+        progress = st.progress(0.0, text="Getting your PDF ready...")
         try:
-            data, stats = convert(pdf_bytes, title, author, language, use_toc,
-                                  int(ppc), use_images, make_cover, strip_nums,
-                                  auto_junk, extra_terms, skip_terms,
-                                  compress, int(quality), int(max_w),
-                                  sort_blocks, preserve_layout, bar)
+            data, stats = convert(
+                pdf_bytes, title, author, language, use_toc, int(ppc),
+                use_images, make_cover, strip_nums, auto_junk,
+                extra_terms, skip_terms, compress, int(quality), int(max_w),
+                sort_blocks, preserve_layout, progress,
+            )
         except Exception as ex:
-            bar.empty()
+            progress.empty()
             st.error(f"Conversion failed: {ex}")
             return
-        bar.empty()
-        st.session_state["epub"] = (data, stats, title)
+        progress.empty()
+        st.session_state["epub"] = {
+            "data": data,
+            "stats": stats,
+            "title": title,
+            "settings_key": settings_key,
+        }
 
-    if "epub" in st.session_state:
-        data, stats, t = st.session_state["epub"]
+    result = st.session_state.get("epub")
+    if result and result.get("settings_key") != settings_key:
+        st.info("Your settings have changed since the last conversion. Press **Convert PDF to EPUB** again to apply the new settings.")
+    elif result:
+        data = result["data"]
+        stats = result["stats"]
+        output_title = result["title"]
+
+        st.success("Your EPUB is ready!")
+        metric_a, metric_b, metric_c = st.columns(3)
+        metric_a.metric("PDF pages", stats["pages"])
+        metric_b.metric("EPUB chapters", stats["chapters"])
+        metric_c.metric("File size", f"{len(data) / 1_000_000:.1f} MB")
+
+        if stats["from_toc"]:
+            st.caption("Chapters were created using the PDF's bookmarks.")
+        else:
+            st.caption(f"Chapters were split into groups of about {int(ppc)} PDF pages.")
+        st.caption(
+            f"Images included: {stats['images']}  ·  "
+            f"Complex pages kept as images: {stats['raster_pages']}  ·  "
+            f"Tables rebuilt: {stats['tables']}"
+        )
+
         if stats["chars"] < 50 * stats["pages"]:
-            st.warning("Very little text found. This is probably a scanned PDF; "
-                       "run OCR on it first (e.g. ocrmypdf), then convert.")
-        st.success(f"{stats['pages']} pages → {stats['chapters']} chapters, "
-                   f"{stats['images']} images, {len(data) / 1e6:.1f} MB"
-                   + (" (chapters from bookmarks)" if stats["from_toc"] else ""))
-        st.caption(f"Layout preserved: {stats['raster_pages']} diagram/page region(s) as images; "
-                   f"{stats['tables']} table(s) reconstructed.")
+            st.warning(
+                "Very little selectable text was found. This PDF may be scanned pages. "
+                "Run OCR on it first, then upload the searchable PDF again."
+            )
         if stats["skipped"]:
             st.caption("Skipped chapters: " + ", ".join(stats["skipped"]))
         if stats.get("junk_images"):
-            st.caption(f"Dropped {stats['junk_images']} repeated inline image(s) "
-                       "(logos/watermarks).")
+            st.caption(f"Ignored {stats['junk_images']} repeated small image(s), such as logos or watermarks.")
         if stats["junk"]:
-            with st.expander("Removed repeated lines"):
+            with st.expander("See repeated text that was removed"):
                 st.write(stats["junk"])
-        fname = re.sub(r"[^\w\- ]+", "", t).strip() or "book"
-        st.download_button("⬇️ Download EPUB", data, f"{fname}.epub",
-                           "application/epub+zip")
+
+        safe_name = re.sub(r"[^\w\- ]+", "", output_title).strip() or "book"
+        st.download_button(
+            "⬇️ Download your EPUB",
+            data,
+            file_name=f"{safe_name}.epub",
+            mime="application/epub+zip",
+            type="primary",
+            use_container_width=True,
+        )
 
 
 if __name__ == "__main__":

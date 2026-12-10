@@ -9,10 +9,9 @@ Install:
 The converter uses EbookLib when installed; otherwise it falls back to the
 small bundled simple_epub.py writer.
 
-This version keeps normal text reflowable, reconstructs ruled PDF tables as
-HTML tables, and rasterizes only pages whose artwork/layout cannot safely be
-separated into independent text and image blocks (for example, collages,
-complex diagrams, and full-page chapter openers).
+This version keeps normal text reflowable, reconstructs reliable ruled PDF
+tables as HTML tables, and rasterizes complex or damaged table pages when
+cell extraction would lose data or reading order.
 """
 
 import hashlib
@@ -122,9 +121,16 @@ def fmt(s):
 
 
 def _is_wingdings_bullet_span(sp):
+    """Recognise bullet glyphs that PyMuPDF maps to braces.
+
+    This PDF uses both Wingdings3 and a Gotham body-font brace glyph for the
+    same bullet marker.  Restrict the brace rule to those known marker fonts
+    so ordinary braces in prose are left alone.
+    """
     font = (sp.get("font") or "").lower()
     text = (sp.get("text") or "").strip()
-    return "wingdings" in font and text in ("}", "}}", "•")
+    marker = text in ("}", "}}", "•")
+    return marker and ("wingdings" in font or "gothamhtf-book" in font)
 
 
 def line_is_bullet(ln):
@@ -492,6 +498,56 @@ def table_rows(table, page=None):
 DAY_TITLE_RE = re.compile(r"^(?:week\s+(\d+)\s+)?day\s+(\d+)\b", re.I)
 
 
+def table_needs_page_raster(table, page=None):
+    """Flag a table whose extracted cells are too damaged to trust.
+
+    Wide side-by-side program grids and tables with merged column labels are
+    more faithfully preserved as a page image than as a misleading HTML table.
+    Regular tables still become native, reflowable EPUB tables.
+    """
+    try:
+        col_count = int(getattr(table, "col_count", 0) or 0)
+        rows = table_rows(table, page)
+    except Exception:
+        return True
+    if not rows:
+        return False
+
+    # PDF pages with two parallel 5-column workout grids are returned as one
+    # 11-column table.  Their cell borders and reading order are unreliable.
+    if col_count >= 8:
+        return True
+
+    # Detect column labels that have been swallowed into a single cell.
+    merged_header = re.compile(
+        r"\b(?:exercise|sets|reps|%\s*1rm|rpe)\b.*"
+        r"\b(?:exercise|sets|reps|%\s*1rm|rpe)\b", re.I
+    )
+    for row in rows[:5]:
+        if any(merged_header.search(str(cell or "")) for cell in row):
+            return True
+
+    # Every repeated Day heading should be followed by an Exercise header. If
+    # the next extracted row is already a workout entry, a border was lost and
+    # the HTML writer would accidentally promote that entry to the header.
+    for i, row in enumerate(rows[:-1]):
+        title_cells = [str(c or "").strip() for c in row if str(c or "").strip()]
+        if len(title_cells) == 1 and DAY_TITLE_RE.match(title_cells[0]):
+            next_row = [str(c or "").strip().lower() for c in rows[i + 1]]
+            if not any("exercise" in cell for cell in next_row):
+                return True
+
+    # A fragment containing only "Week / Exercise / Sets" is usually a
+    # broken slice of a larger program grid, not a meaningful two-column table.
+    if col_count <= 2 and rows:
+        first = [str(c or "").strip().lower() for c in rows[0]]
+        rest = " ".join(str(c or "").strip().lower() for row in rows[1:] for c in row)
+        if "week" in first and "exercise" in rest and "sets" in rest:
+            return True
+
+    return False
+
+
 def is_day_title_row(row):
     nonempty = [str(c or "").strip() for c in row if str(c or "").strip()]
     return len(nonempty) == 1 and bool(DAY_TITLE_RE.match(nonempty[0]))
@@ -740,7 +796,9 @@ def should_rasterize_page(page, blocks, tables, drawings):
         pass
 
     if tables:
-        return False
+        # If even one detected grid is structurally damaged, preserve the whole
+        # page as a high-resolution image rather than omit or mislabel cells.
+        return any(table_needs_page_raster(table, page) for table in tables)
     if max_img_ratio >= 0.62 and text_chars < 2500:
         return True
 
@@ -1384,7 +1442,7 @@ def main():
             help="Turn off for two-column PDFs if the reading order is wrong")
         preserve_layout = st.checkbox(
             "Preserve complex pages and reconstruct PDF tables", True,
-            help="Keeps diagrams/collages/chapter openers as page images and turns ruled tables into real EPUB tables.")
+            help="Keeps complex diagrams and damaged table layouts as page images; reconstructs reliable ruled tables as EPUB tables.")
         compress = st.checkbox("Compress images (smaller file)", True)
         quality = st.slider("JPEG quality", 40, 90, 70,
                             help="Lower = smaller file, blurrier images")

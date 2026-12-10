@@ -4,7 +4,10 @@ Run:
     streamlit run app.py
 
 Install:
-    pip install streamlit pymupdf ebooklib pillow
+    python -m pip install -r requirements.txt
+
+The converter uses EbookLib when installed; otherwise it falls back to the
+small bundled simple_epub.py writer.
 
 This version keeps normal text reflowable, reconstructs ruled PDF tables as
 HTML tables, and rasterizes only pages whose artwork/layout cannot safely be
@@ -24,8 +27,16 @@ try:
 except ImportError:  # older installs
     import fitz
 
-import streamlit as st
-from ebooklib import epub
+try:
+    import streamlit as st
+except ImportError:  # allows the conversion core to be tested without the UI package
+    st = None
+
+try:
+    from ebooklib import epub
+except ImportError:  # dependency-free EPUB writer fallback
+    from simple_epub import epub
+
 from PIL import Image
 
 
@@ -63,14 +74,19 @@ div.box p { margin: 0 0 0.25em 0; text-align: left;
 p.post { font-family: monospace; font-size: 0.85em; text-align: left;
          margin: 0 0 0.35em 0; padding-left: 0.8em;
          border-left: 2px solid rgba(128, 128, 128, 0.5); }
-figure.page-art { margin: 1em 0; text-align: center; page-break-inside: avoid; }
-figure.page-art img { width: 100%; max-width: 100%; height: auto; }
-table.pdf-table { border-collapse: collapse; width: 100%; margin: 0.8em 0 1.2em 0;
+p.bullet { text-align: left; padding-left: 1.25em; text-indent: -1.1em;
+           margin: 0 0 0.55em 0; }
+.table-wrap { width: 100%; max-width: 100%; overflow-x: auto;
+              margin: 0.8em 0 1.2em 0; page-break-inside: avoid; }
+table.pdf-table { border-collapse: collapse; width: 100%; min-width: 28rem;
                    font-size: 0.82em; line-height: 1.25; page-break-inside: avoid; }
 table.pdf-table th, table.pdf-table td { border: 1px solid #888; padding: 0.28em 0.35em;
-                                         text-align: center; vertical-align: middle; }
+                                         text-align: center; vertical-align: middle;
+                                         overflow-wrap: break-word; }
 table.pdf-table th { background: #e7edf5; font-weight: bold; }
 table.pdf-table tr.table-title th { background: #cbd8eb; font-size: 1.05em; }
+figure.page-art { margin: 1em 0; text-align: center; page-break-inside: avoid; }
+figure.page-art img { width: 100%; max-width: 100%; height: auto; }
 """
 
 
@@ -105,8 +121,22 @@ def fmt(s):
     return escape(s).replace(IT_ON, "<i>").replace(IT_OFF, "</i>")
 
 
+def _is_wingdings_bullet_span(sp):
+    font = (sp.get("font") or "").lower()
+    text = (sp.get("text") or "").strip()
+    return "wingdings" in font and text in ("}", "}}", "•")
+
+
+def line_is_bullet(ln):
+    return any(_is_wingdings_bullet_span(sp) for sp in ln.get("spans", []))
+
+
 def line_text(ln):
-    return clean_xml("".join(sp["text"] for sp in ln["spans"])).strip()
+    # Wingdings3 maps its bullet glyph to a literal brace in text extraction.
+    # Omit that glyph; pages_to_items emits a real semantic bullet instead.
+    parts = [sp["text"] for sp in ln.get("spans", [])
+             if not _is_wingdings_bullet_span(sp)]
+    return clean_xml("".join(parts)).strip()
 
 
 def is_italic(sp):
@@ -118,6 +148,8 @@ def line_html(ln):
     """Line text with italic runs wrapped in private markers."""
     parts = []
     for sp in ln["spans"]:
+        if _is_wingdings_bullet_span(sp):
+            continue
         t = clean_xml(sp["text"])
         if not t:
             continue
@@ -233,10 +265,12 @@ def shrink_image(data, quality, max_w):
 
 
 def looks_like_mask_frame(data):
-    """Reject isolated soft-mask/clip-path fragments that look like blank frames.
+    """Reject flat white clipping placeholders with dark rectangular borders.
 
-    InDesign PDFs sometimes expose clipping masks as ordinary image blocks.
-    These appear in EPUB as black/white rectangles and are not page artwork.
+    The original PDF includes several such masks as image blocks. They carry
+    no artwork: the centre is uniformly white and only the thin outer edge is
+    dark. Sampling the actual edge (rather than a 6% band) catches the thin
+    border without misclassifying photos or charts.
     """
     try:
         im = Image.open(io.BytesIO(data)).convert("L")
@@ -244,27 +278,23 @@ def looks_like_mask_frame(data):
         if w < 60 or h < 60:
             return False
         px = im.load()
-        band_x = max(2, int(w * 0.06))
-        band_y = max(2, int(h * 0.06))
-        border_vals = []
-        center_vals = []
-        # Sample rather than scan every pixel; these are generally small images.
-        sx, sy = max(1, w // 90), max(1, h // 90)
+        sx, sy = max(1, w // 100), max(1, h // 100)
+        band_x, band_y = max(2, int(w * 0.018)), max(2, int(h * 0.018))
+        border, center = [], []
         for y in range(0, h, sy):
             for x in range(0, w, sx):
-                v = px[x, y]
+                value = px[x, y]
                 if x < band_x or x >= w - band_x or y < band_y or y >= h - band_y:
-                    border_vals.append(v)
+                    border.append(value)
                 elif w * 0.2 < x < w * 0.8 and h * 0.2 < y < h * 0.8:
-                    center_vals.append(v)
-        if not border_vals or not center_vals:
+                    center.append(value)
+        if len(border) < 20 or len(center) < 20:
             return False
-        border_mean = sum(border_vals) / len(border_vals)
-        center_mean = sum(center_vals) / len(center_vals)
-        # The bad blocks in this sample PDF are white interiors surrounded by
-        # a dark clipping outline. Genuine drawings generally have content in
-        # the centre and do not meet this simple contrast test.
-        return center_mean > 238 and border_mean < 85
+        center_mean = sum(center) / len(center)
+        center_var = sum((v - center_mean) ** 2 for v in center) / len(center)
+        border_mean = sum(border) / len(border)
+        # Blank interior + dark thin frame is a mask, not a useful image.
+        return center_mean >= 248 and center_var ** 0.5 <= 3.5 and border_mean <= 55
     except Exception:
         return False
 
@@ -302,7 +332,7 @@ def detect_tables(page, drawings=None):
         candidates = list(page.find_tables(strategy="lines_strict").tables)
         good = []
         for table in candidates:
-            rows = table_rows(table)
+            rows = table_rows(table, page)
             cells = [cell for row in rows for cell in row]
             nonempty = [cell for cell in cells if cell.strip()]
             useful = [cell for cell in nonempty if len(cell.strip()) > 1]
@@ -318,17 +348,140 @@ def detect_tables(page, drawings=None):
         return []
 
 
-def table_rows(table):
-    """Clean PyMuPDF table cells while preserving row and column structure."""
-    rows = []
+def _repair_merged_day_row(page, table, row_index, raw_row):
+    """Split a PDF cell that swallowed a data row and the next Day title.
+
+    A few pages have a missing/overprinted horizontal rule. PyMuPDF then
+    reports one full-width cell containing (for example) ``Ver Pull 3 8 NA
+    6 to 8\nWeek 3 Day 3``. The text positions still line up with the adjacent
+    grid columns, so recover the data cells from word coordinates and emit
+    the day title as a separate row.
+    """
+    if page is None:
+        return None
+    cols = len(raw_row)
     try:
-        raw = table.extract() or []
+        row_obj = table.rows[row_index]
+        cells = row_obj.cells
+    except Exception:
+        return None
+    if len(cells) != cols:
+        return None
+
+    candidate_index = None
+    title = None
+    for ci, value in enumerate(raw_row):
+        if not value:
+            continue
+        text = str(value).strip()
+        lines = [part.strip() for part in text.splitlines() if part.strip()]
+        if len(lines) < 2:
+            continue
+        title_match = next((re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I)
+                            for line in lines if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I)), None)
+        if title_match and all(not str(v or "").strip() for j, v in enumerate(raw_row) if j != ci):
+            candidate_index = ci
+            title_line = next(line for line in lines
+                              if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I))
+            title = re.sub(r"\s+", " ", title_line).strip()
+            break
+    if candidate_index is None or cells[candidate_index] is None:
+        return None
+
+    # Find an ordinary row with one rectangular cell per column to recover
+    # the table's x-boundaries.
+    good_cell_rows = []
+    for ri, other in enumerate(table.rows):
+        try:
+            cc = other.cells
+        except Exception:
+            continue
+        if len(cc) == cols and all(cell is not None for cell in cc):
+            good_cell_rows.append(cc)
+    if not good_cell_rows:
+        return None
+    merged_box = cells[candidate_index]
+    mid_y = (merged_box[1] + merged_box[3]) / 2
+    base_cells = min(good_cell_rows,
+                     key=lambda cc: abs(((cc[0][1] + cc[0][3]) / 2) - mid_y))
+    edges = [base_cells[0][0]] + [cell[2] for cell in base_cells]
+    if len(edges) != cols + 1:
+        return None
+
+    try:
+        words = page.get_text("words", clip=fitz.Rect(*merged_box))
+    except Exception:
+        return None
+    if not words:
+        return None
+
+    # Group words into visual baselines. PDF extraction block/line numbers are
+    # often different per table cell, so y-position is the reliable grouping.
+    word_rows = []
+    for word in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+        cy = (word[1] + word[3]) / 2
+        target = next((group for group in word_rows if abs(group[0] - cy) <= 2.0), None)
+        if target is None:
+            target = [cy, []]
+            word_rows.append(target)
+        target[1].append(word)
+    word_rows.sort(key=lambda group: group[0])
+
+    title_row_index = None
+    for li, (_, line_words) in enumerate(word_rows):
+        line_text_value = " ".join(w[4] for w in sorted(line_words, key=lambda w: w[0]))
+        if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line_text_value.strip(), re.I):
+            title_row_index = li
+            title = re.sub(r"\s+", " ", line_text_value).strip()
+            break
+    if title_row_index is None or title_row_index == 0:
+        return None
+
+    # Text before the Day title is the swallowed data row. Assign words to the
+    # adjacent cell columns using the nearest known vertical grid boundaries.
+    values = [[] for _ in range(cols)]
+    for _, line_words in word_rows[:title_row_index]:
+        for word in sorted(line_words, key=lambda w: w[0]):
+            center_x = (word[0] + word[2]) / 2
+            col = next((j for j in range(cols)
+                        if edges[j] - 1 <= center_x <= edges[j + 1] + 1), None)
+            if col is not None:
+                values[col].append(word[4])
+    data_row = [" ".join(parts).strip() for parts in values]
+    if not any(data_row):
+        return None
+    return data_row, [title] + [""] * (cols - 1)
+
+
+def table_rows(table, page=None):
+    """Clean PyMuPDF cells, repairing merged day headers where possible."""
+    try:
+        raw = [list(row or []) for row in (table.extract() or [])]
     except Exception:
         return []
-    for row in raw:
+
+    repaired = []
+    for ri, row in enumerate(raw):
+        fix = _repair_merged_day_row(page, table, ri, row)
+        if fix:
+            data_row, title_row = fix
+            repaired.append(data_row)
+            repaired.append(title_row)
+        else:
+            repaired.append(row)
+
+    rows = []
+    for row in repaired:
         cleaned = [clean_xml(str(cell or "")).replace("\n", " ").strip()
                    for cell in (row or [])]
+        # PyMuPDF sometimes emits a phantom trailing row containing only an
+        # RPE value after a merged/overprinted row. It has no exercise or sets.
+        nonempty = [(i, value) for i, value in enumerate(cleaned) if value]
+        if (len(nonempty) == 1 and nonempty[0][0] == len(cleaned) - 1
+                and re.fullmatch(r"\d+(?:\.\d+)?\s+to\s+\d+(?:\.\d+)?", nonempty[0][1], re.I)):
+            continue
         rows.append(cleaned)
+
     # Remove trailing columns that are empty in every row.
     while rows and rows[0] and all(not row[-1] for row in rows):
         for row in rows:
@@ -336,40 +489,89 @@ def table_rows(table):
     return rows
 
 
-def table_groups(table):
-    """Convert one or two side-by-side PDF tables to independent row groups."""
-    rows = table_rows(table)
+DAY_TITLE_RE = re.compile(r"^(?:week\s+(\d+)\s+)?day\s+(\d+)\b", re.I)
+
+
+def is_day_title_row(row):
+    nonempty = [str(c or "").strip() for c in row if str(c or "").strip()]
+    return len(nonempty) == 1 and bool(DAY_TITLE_RE.match(nonempty[0]))
+
+
+def day_title_key(rows):
+    if not rows:
+        return None
+    for row in rows[:3]:
+        if is_day_title_row(row):
+            title = next(str(c).strip() for c in row if str(c or "").strip())
+            match = DAY_TITLE_RE.match(title)
+            if match:
+                week = int(match.group(1) or 0)
+                day = int(match.group(2))
+                return (week, day, title.lower())
+    return None
+
+
+def split_table_sections(rows):
+    """Split a tall program grid at repeated Day N / Week N Day N title rows."""
+    if not rows:
+        return []
+    starts = [i for i, row in enumerate(rows) if is_day_title_row(row)]
+    if len(starts) <= 1:
+        return [rows]
+    if starts[0] > 0:
+        starts.insert(0, 0)
+    sections = []
+    for i, start in enumerate(starts):
+        stop = starts[i + 1] if i + 1 < len(starts) else len(rows)
+        part = [r[:] for r in rows[start:stop] if any(str(c or "").strip() for c in r)]
+        if part:
+            sections.append(part)
+    return sections or [rows]
+
+
+def table_groups(table, page=None):
+    """Split side-by-side grids, then split each column into individual days.
+
+    Some PDF program pages are encoded as one 11-column grid: a 5-column
+    program, an empty gutter, then another 5-column program. On subsequent
+    rows those same columns contain Day 1/Day 2, Day 3/Day 4, etc. Splitting
+    the two columns and then the repeated day bands lets us interleave every
+    day in logical order and gives each day its own phone-readable table.
+    """
+    rows = table_rows(table, page)
     if not rows:
         return []
     cols = max((len(r) for r in rows), default=0)
     if cols < 2:
-        return [rows]
+        return split_table_sections(rows)
     for row in rows:
         row.extend([""] * (cols - len(row)))
 
-    # Some sample-program pages contain two grids separated by one fully blank
-    # column. Split those grids before writing HTML so the EPUB remains legible
-    # on a phone instead of forcing an 11-column table into a narrow screen.
-    for sep in range(1, cols - 1):
-        blank_fraction = sum(not row[sep] for row in rows) / max(1, len(rows))
-        if blank_fraction >= 0.75:
-            # A PDF with adjacent grids can duplicate the neighbouring table's
-            # text into one separator cell. When the remaining right-hand
-            # cells already contain data, drop that duplicated separator text.
+    groups = [rows]
+    for sep in range(2, cols - 2):
+        blank_fraction = sum(not str(row[sep] or "").strip() for row in rows) / max(1, len(rows))
+        if blank_fraction >= 0.70:
+            # The gutter should be blank. Any extracted text there is usually
+            # a duplicated neighbouring cell or a PDF clipping artefact.
             for row in rows:
-                if row[sep] and len(row[sep]) > 20 and any(row[sep + 1:]):
-                    row[sep] = ""
-            if all(not row[sep] for row in rows):
-                left = [row[:sep] for row in rows]
-                right = [row[sep + 1:] for row in rows]
-                groups = [g for g in (left, right) if any(any(c for c in r) for r in g)]
-                if len(groups) == 2 and max(len(r) for r in groups[0]) >= 2:
-                    return groups
-    return [rows]
+                row[sep] = ""
+            left = [row[:sep] for row in rows]
+            right = [row[sep + 1:] for row in rows]
+            candidates = [g for g in (left, right)
+                          if max((len(r) for r in g), default=0) >= 2
+                          and any(any(str(c or "").strip() for c in r) for r in g)]
+            if len(candidates) == 2:
+                groups = candidates
+                break
+
+    sections = []
+    for group in groups:
+        sections.extend(split_table_sections(group))
+    return sections
 
 
 def html_table(rows):
-    """Build an accessible HTML table from one extracted table group."""
+    """Build one accessible, reflow-friendly HTML table for a single day."""
     if not rows:
         return ""
     rows = [r[:] for r in rows]
@@ -377,31 +579,39 @@ def html_table(rows):
     for row in rows:
         row.extend([""] * (cols - len(row)))
 
-    out = ['<table class="pdf-table">']
+    out = ['<div class="table-wrap"><table class="pdf-table">']
     start = 0
-    # A single non-empty cell in the first row is normally the table's title
-    # band (e.g. "Day 1"), not a data row.
-    first_nonempty = [c for c in rows[0] if c]
-    if len(first_nonempty) == 1:
-        out.append('<thead><tr class="table-title"><th colspan="%d">%s</th></tr>' %
-                   (cols, escape(first_nonempty[0])))
+    if is_day_title_row(rows[0]):
+        title = next(str(c).strip() for c in rows[0] if str(c or "").strip())
+        out.append(f'<thead><tr class="table-title"><th colspan="{cols}">{escape(title)}</th></tr>')
         start = 1
     else:
-        out.append("<thead>")
+        first_nonempty = [str(c).strip() for c in rows[0] if str(c or "").strip()]
+        if len(first_nonempty) == 1:
+            out.append(f'<thead><tr class="table-title"><th colspan="{cols}">{escape(first_nonempty[0])}</th></tr>')
+            start = 1
+        else:
+            out.append("<thead>")
 
     if start < len(rows):
         header = rows[start]
-        if any(header):
-            out.append("<tr>" + "".join(f"<th>{escape(c).replace(chr(10), '<br/>')}</th>"
-                                         for c in header) + "</tr>")
+        if any(str(c or "").strip() for c in header):
+            out.append("<tr>" + "".join(
+                f'<th scope="col">{escape(str(c or "")).replace(chr(10), "<br/>")}</th>'
+                for c in header) + "</tr>")
             start += 1
     out.append("</thead><tbody>")
     for row in rows[start:]:
-        if not any(row):
+        if not any(str(c or "").strip() for c in row):
             continue
-        out.append("<tr>" + "".join(f"<td>{escape(c).replace(chr(10), '<br/>')}</td>"
-                                     for c in row) + "</tr>")
-    out.append("</tbody></table>")
+        if is_day_title_row(row):
+            title = next(str(c).strip() for c in row if str(c or "").strip())
+            out.append(f'<tr class="table-title"><th colspan="{cols}">{escape(title)}</th></tr>')
+            continue
+        out.append("<tr>" + "".join(
+            f'<td>{escape(str(c or "")).replace(chr(10), "<br/>")}</td>'
+            for c in row) + "</tr>")
+    out.append("</tbody></table></div>")
     return "".join(out)
 
 
@@ -611,22 +821,79 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 events.append((graphic_region.y0, graphic_region.x0, sequence,
                                "regionimg", (key, alt or f"Diagram from PDF page {pno + 1}")))
 
-        # Tables are first-class layout objects. Their cells are removed from
-        # normal line extraction below to prevent duplicated/scrambled text.
+        # Tables are first-class layout objects. Remove their source text from
+        # line extraction, then sort extracted Day/Week sections chronologically.
+        table_entries = []
         for ti, table in enumerate(tables):
             try:
                 x0, y0, x1, y1 = table.bbox
                 table_rects.append((x0, y0, x1, y1))
-                groups = table_groups(table)
-                html = "".join(html_table(g) for g in groups if g)
-                if html:
-                    next_block = next((bi for bi, b in enumerate(blocks)
-                                       if b.get("bbox", (0, 0, 0, 0))[3] >= y0),
-                                      len(blocks) + ti)
-                    sequence = next_block * 10000 - 1 + ti
-                    events.append((y0, x0, sequence, "table", html))
+                for gi, section in enumerate(table_groups(table, page)):
+                    html = html_table(section)
+                    if html:
+                        table_entries.append({
+                            "bbox": (x0, y0, x1, y1),
+                            "html": html,
+                            "key": day_title_key(section),
+                            "table_index": ti,
+                            "section_index": gi,
+                        })
             except Exception:
                 continue
+
+        if table_entries:
+            # Keep tables in their original vertical section. A sample-program
+            # page can finish one block at the top and begin another block
+            # below a large heading (for example, the transition into the
+            # Advanced Powerlifting Intensification Block). Sorting every Day
+            # title on the page together moves lower tables above that heading.
+            # Split at visible non-table headings first, then sort only within
+            # each section so left/right day grids can still be interleaved.
+            section_breaks = []
+            for block in blocks:
+                if block.get("type") != 0:
+                    continue
+                for ln in block.get("lines", []):
+                    t = line_text(ln)
+                    if not t or len(t) > 180 or in_edge(ln, h):
+                        continue
+                    cx = (ln["bbox"][0] + ln["bbox"][2]) / 2
+                    cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+                    if any(tx0 <= cx <= tx1 and ty0 <= cy <= ty1
+                           for tx0, ty0, tx1, ty1 in table_rects):
+                        continue
+                    if graphic_region is not None and graphic_region.contains(fitz.Point(cx, cy)):
+                        continue
+                    if line_size(ln) >= body * 1.10:
+                        section_breaks.append((ln["bbox"][1], t))
+            section_breaks = sorted(set(section_breaks), key=lambda item: item[0])
+
+            by_section = {}
+            for entry in table_entries:
+                y0 = entry["bbox"][1]
+                section = sum(1 for heading_y, _ in section_breaks if heading_y < y0)
+                by_section.setdefault(section, []).append(entry)
+
+            for section in sorted(by_section):
+                section_entries = by_section[section]
+                if all(entry["key"] is not None for entry in section_entries):
+                    section_entries.sort(key=lambda entry: entry["key"])
+                else:
+                    # Without explicit Day labels, preserve conventional page
+                    # reading order: top-to-bottom, then left-to-right.
+                    section_entries.sort(key=lambda entry: (entry["bbox"][1],
+                                                             entry["bbox"][0],
+                                                             entry["table_index"],
+                                                             entry["section_index"]))
+                section_y = min(entry["bbox"][1] for entry in section_entries)
+                base_block = next((bi for bi, b in enumerate(blocks)
+                                   if b.get("bbox", (0, 0, 0, 0))[3] >= section_y), len(blocks))
+                for rank, entry in enumerate(section_entries):
+                    # Keep each section's tables contiguous immediately after
+                    # its own heading, not all at the top of the PDF page.
+                    event_y = section_y + rank * 0.015
+                    sequence = base_block * 10000 - 1 + rank
+                    events.append((event_y, page.rect.x0, sequence, "table", entry["html"]))
 
         for bi, block in enumerate(blocks):
             if block.get("type") == 1:
@@ -711,6 +978,10 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             t = line_text(ln)
             if not t:
                 continue
+            # PyMuPDF may expose the same Wingdings bullet twice: once as a
+            # brace-only line in the body font and once with the actual text.
+            if t in ("}", "}}") and not line_is_bullet(ln):
+                continue
             if in_edge(ln, h) and norm(t) in junk:
                 continue
             if strip_nums and PAGE_NUM.fullmatch(t):
@@ -750,6 +1021,16 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 body_full = False
                 continue
             box_state = None
+
+            # ---- semantic bullet lists (Wingdings3 marker in the source PDF) ----
+            if line_is_bullet(ln):
+                items.append(("bullet", html))
+                body_full = False
+                continue
+            if not first and items and items[-1][0] == "bullet":
+                items[-1] = ("bullet", join_lines(items[-1][1], html))
+                body_full = False
+                continue
 
             # ---- monospace (forum comments, chat) ----
             font = line_font(ln)
@@ -840,6 +1121,8 @@ def items_to_html(items, img_name):
                 out.append(f'<div class="box">{rows}</div>')
         elif kind == "post":
             out.append(f'<p class="post">{fmt(val)}</p>')
+        elif kind == "bullet":
+            out.append(f'<p class="bullet">• {fmt(val)}</p>')
         elif kind == "table":
             out.append(val)
         elif kind in ("h1", "h2"):
@@ -1146,4 +1429,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if st is None:
+        raise SystemExit("Install Streamlit to run the interface: pip install streamlit")
     main()

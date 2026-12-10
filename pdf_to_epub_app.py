@@ -77,13 +77,18 @@ p.bullet { text-align: left; padding-left: 1.25em; text-indent: -1.1em;
            margin: 0 0 0.55em 0; }
 .table-wrap { width: 100%; max-width: 100%; overflow-x: auto;
               margin: 0.8em 0 1.2em 0; page-break-inside: avoid; }
-table.pdf-table { border-collapse: collapse; width: 100%; min-width: 28rem;
-                   font-size: 0.82em; line-height: 1.25; page-break-inside: avoid; }
-table.pdf-table th, table.pdf-table td { border: 1px solid #888; padding: 0.28em 0.35em;
+table.pdf-table { border-collapse: collapse; width: 100%; max-width: 100%;
+                   table-layout: auto; font-size: 0.78em; line-height: 1.25;
+                   page-break-inside: avoid; }
+table.pdf-table th, table.pdf-table td { border: 1px solid #888; padding: 0.28em 0.32em;
                                          text-align: center; vertical-align: middle;
-                                         overflow-wrap: break-word; }
+                                         white-space: normal; word-break: normal;
+                                         overflow-wrap: normal; hyphens: none; }
 table.pdf-table th { background: #e7edf5; font-weight: bold; }
-table.pdf-table tr.table-title th { background: #cbd8eb; font-size: 1.05em; }
+table.pdf-table tr.table-title th { background: #cbd8eb; font-size: 1.0em; }
+/* Keep genuinely dense 4+ column tables intact; the wrapper can scroll them. */
+table.pdf-table.wide { width: max-content; min-width: 100%; max-width: none; }
+table.pdf-table.wide th, table.pdf-table.wide td { min-width: 4.2em; }
 figure.page-art { margin: 1em 0; text-align: center; page-break-inside: avoid; }
 figure.page-art img { width: 100%; max-width: 100%; height: auto; }
 """
@@ -635,7 +640,8 @@ def html_table(rows):
     for row in rows:
         row.extend([""] * (cols - len(row)))
 
-    out = ['<div class="table-wrap"><table class="pdf-table">']
+    table_class = "pdf-table wide" if cols >= 4 else "pdf-table"
+    out = [f'<div class="table-wrap"><table class="{table_class}">']
     start = 0
     if is_day_title_row(rows[0]):
         title = next(str(c).strip() for c in rows[0] if str(c or "").strip())

@@ -75,13 +75,6 @@ p.post { font-family: monospace; font-size: 0.85em; text-align: left;
          border-left: 2px solid rgba(128, 128, 128, 0.5); }
 p.bullet { text-align: left; padding-left: 1.25em; text-indent: -1.1em;
            margin: 0 0 0.55em 0; }
-/* Contents entries: keep the page number in its own right-aligned column. */
-p.toc-entry { display: table; width: 100%; table-layout: auto;
-              margin: 0 0 0.42em 0; text-align: left; }
-p.toc-entry .toc-title { display: table-cell; width: 100%;
-                          padding-right: 0.65em; text-align: left; }
-p.toc-entry .toc-page { display: table-cell; white-space: nowrap;
-                        text-align: right; vertical-align: bottom; }
 .table-wrap { width: 100%; max-width: 100%; overflow-x: auto;
               margin: 0.8em 0 1.2em 0; page-break-inside: avoid; }
 table.pdf-table { border-collapse: collapse; width: 100%; max-width: 100%;
@@ -787,6 +780,70 @@ def render_region_image(page, region, store, *, compress, quality, max_w):
                               quality=quality, max_w=max_w, kind="page")
 
 
+TOC_DOT_LEADER_RE = re.compile(r"(?:[.·•]\s*){5,}|(?:…\s*){2,}")
+TOC_PAGE_NUMBER_RE = re.compile(r"^\s*\d{1,4}[A-Za-z]?\s*$")
+
+
+def looks_like_contents_page(blocks, page_width, page_height):
+    """Recognise printed contents pages whose leaders/page numbers must not reflow.
+
+    Leaders may be text glyphs or vector dots. Check repeated dot runs and
+    right-aligned page-number columns, including numbers extracted as separate
+    text blocks. A normal numbered list is unlikely to satisfy these signals.
+    """
+    leader_rows = set()
+    aligned_number_rows = set()
+    number_only_rows = []
+    title_rows = []
+    y_tolerance = max(3.0, page_height * 0.004)
+
+    for block in blocks:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            text = line_text(line)
+            y0, y1 = line["bbox"][1], line["bbox"][3]
+            if not text or y1 < page_height * 0.06 or y0 > page_height * 0.94:
+                continue
+            y = (line["bbox"][1] + line["bbox"][3]) / 2
+            if TOC_DOT_LEADER_RE.search(text):
+                leader_rows.add(round(y / y_tolerance))
+
+            spans = [sp for sp in line.get("spans", [])
+                     if (sp.get("text") or "").strip()]
+            right_numbers = [sp for sp in spans
+                             if TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))
+                             and sp.get("bbox", (0, 0, 0, 0))[2] >= page_width * 0.72]
+            title_spans = [sp for sp in spans
+                           if not TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))]
+            if right_numbers and title_spans:
+                aligned_number_rows.add(round(y / y_tolerance))
+            elif TOC_PAGE_NUMBER_RE.fullmatch(text):
+                x1 = line["bbox"][2]
+                if x1 >= page_width * 0.72:
+                    number_only_rows.append((y, line["bbox"][0]))
+            elif len(text) > 2:
+                title_rows.append((y, line["bbox"][0]))
+
+    # Repeated visible dotted leaders are a strong contents-page signal.
+    if len(leader_rows) >= 2:
+        return True
+
+    # Some PDFs draw the leaders as vector dots, leaving only a right-aligned
+    # page-number span alongside each title in the text layer.
+    if len(aligned_number_rows) >= 3:
+        return True
+
+    # Handle numbers and titles stored as separate text blocks on one baseline.
+    matched_rows = set()
+    for number_y, _number_x in number_only_rows:
+        if any(abs(number_y - title_y) <= y_tolerance
+               and title_x < page_width * 0.72
+               for title_y, title_x in title_rows):
+            matched_rows.add(round(number_y / y_tolerance))
+    return len(matched_rows) >= 3
+
+
 def should_rasterize_page(page, blocks, tables, drawings):
     """Return True only when separating the page into regions is impractical."""
     text_chars = sum(len(line_text(ln)) for b in blocks if b.get("type") == 0
@@ -812,6 +869,11 @@ def should_rasterize_page(page, blocks, tables, drawings):
         # If even one detected grid is structurally damaged, preserve the whole
         # page as a high-resolution image rather than omit or mislabel cells.
         return any(table_needs_page_raster(table, page) for table in tables)
+
+    # Preserve printed contents pages as page images. Reflowing their dotted
+    # leaders and page-number columns as normal paragraphs breaks the layout.
+    if looks_like_contents_page(blocks, page.rect.width, page.rect.height):
+        return True
     if max_img_ratio >= 0.62 and text_chars < 2500:
         return True
 
@@ -1164,8 +1226,6 @@ def item_len(item):
         return 0
     if kind in ("pageimg", "regionimg"):
         return len(val[1])
-    if kind == "toc":
-        return sum(len(title) + len(page) for title, page in val)
     if kind == "box":
         return sum(len(plain(v)) for v in val)
     if kind == "table":
@@ -1198,14 +1258,6 @@ def items_to_html(items, img_name):
             out.append(f'<p class="bullet">• {fmt(val)}</p>')
         elif kind == "table":
             out.append(val)
-        elif kind == "toc":
-            for title, page in val:
-                out.append(
-                    '<p class="toc-entry">'
-                    f'<span class="toc-title">{escape(title)}</span>'
-                    f'<span class="toc-page">{escape(page)}</span>'
-                    '</p>'
-                )
         elif kind in ("h1", "h2"):
             out.append(f"<{kind}>{escape(plain(val))}</{kind}>")
         else:
@@ -1243,51 +1295,6 @@ def plan_chapters(doc, use_toc, pages_per_chapter):
 
 def parse_terms(s):
     return [x.strip().lower() for x in (s or "").split(",") if x.strip()]
-
-
-TOC_LEADER_RE = re.compile(
-    r"(?P<title>.*?)(?P<leader>(?:\.\s*){3,}|…{2,}|·{3,})"
-    r"\s*(?P<page>\d{1,3})(?=\s|$)",
-    re.S,
-)
-
-
-def extract_toc_entries(text):
-    """Turn dot-leader contents text into (title, printed_page) pairs.
-
-    PDF extraction can put several contents entries on one visual line, or
-    split one long title over multiple lines. Scanning from one dot leader to
-    the next handles both cases without depending on the PDF's line wrapping.
-    """
-    text = clean_xml(text or "")
-    entries = []
-    cursor = 0
-    for match in TOC_LEADER_RE.finditer(text):
-        title = text[cursor:match.start("leader")]
-        if not entries:
-            title = re.sub(
-                r"^\s*(?:(?:table\s+of\s+)?contents)\s*",
-                "", title, flags=re.I,
-            )
-        title = re.sub(r"\s+", " ", title).strip(" \t\r\n-–—")
-        page = match.group("page")
-        if title:
-            entries.append((title, page))
-        cursor = match.end()
-    return entries
-
-
-def is_contents_chapter(title, items):
-    """Identify a real contents chapter, not an ordinary chapter with dots."""
-    title_hint = (title or "").strip().casefold() in {
-        "toc", "contents", "table of contents"
-    }
-    text_parts = [plain(value) for kind, value in items
-                  if kind in ("p", "h1", "h2") and isinstance(value, str)]
-    sample = " ".join(text_parts).strip()
-    marker_count = len(list(TOC_LEADER_RE.finditer(sample)))
-    content_hint = bool(re.match(r"^(?:table\s+of\s+)?contents\b", sample, re.I))
-    return (title_hint or content_hint) and marker_count >= 4
 
 
 def guess_cover_title(doc, fallback):
@@ -1385,15 +1392,6 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
                                store, use_images, strip_nums, junk, extra,
                                compress, quality, max_w, sort_blocks,
                                preserve_layout, progress)
-        if is_contents_chapter(ctitle, items):
-            raw_toc = " ".join(
-                plain(value) for kind, value in items
-                if kind in ("p", "h1", "h2") and isinstance(value, str)
-            )
-            entries = extract_toc_entries(raw_toc)
-            if len(entries) >= 4:
-                items = [("toc", entries)]
-                ctitle = "Contents"
         total_chars += sum(item_len(it) for it in items)
         table_count += sum(it[1].count("<table") for it in items if it[0] == "table")
         raster_pages += sum(1 for it in items if it[0] in ("pageimg", "regionimg"))
@@ -1585,7 +1583,7 @@ def main():
         "Keep complex page layouts and tables",
         value=True,
         key=f"preserve_layout_{file_token}",
-        help="Recommended. Complex diagrams and damaged tables are kept as images; reliable tables are rebuilt as real ebook tables.",
+        help="Recommended. Complex diagrams, printed contents pages, and damaged tables are kept as images; reliable tables are rebuilt as real ebook tables.",
     )
 
     with st.expander("Clean up page numbers, headers, and unwanted text", expanded=False):
@@ -1703,7 +1701,7 @@ def main():
             st.caption(f"Chapters were split into groups of about {int(ppc)} PDF pages.")
         st.caption(
             f"Images included: {stats['images']}  ·  "
-            f"Complex pages kept as images: {stats['raster_pages']}  ·  "
+            f"Complex layouts/contents pages kept as images: {stats['raster_pages']}  ·  "
             f"Tables rebuilt: {stats['tables']}"
         )
 

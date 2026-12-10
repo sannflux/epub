@@ -16,9 +16,10 @@ cell extraction would lose data or reading order.
 
 import hashlib
 import io
+import math
 import re
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from html import escape
 
 try:
@@ -59,7 +60,7 @@ PAGE_NUM = re.compile(r"(page\s*)?\d{1,4}", re.I)
 
 CSS = """\
 body { line-height: 1.5; }
-p { margin: 0 0 0.8em 0; text-align: justify; }
+p { margin: 0 0 0.8em 0; text-align: left; }
 h1, h2 { text-align: center; line-height: 1.2; margin: 1.2em 0 0.6em 0;
          page-break-after: avoid; }
 img { max-width: 100%; height: auto; }
@@ -189,6 +190,19 @@ def line_size(ln):
     return sizes.most_common(1)[0][0] if sizes else 0
 
 
+def line_is_bold(ln):
+    """Return True when the line's dominant text is bold."""
+    weighted = Counter()
+    for sp in ln.get("spans", []):
+        text = (sp.get("text") or "").strip()
+        if not text:
+            continue
+        font = (sp.get("font") or "").lower()
+        bold = bool(sp.get("flags", 0) & 16) or "bold" in font
+        weighted[bold] += len(text)
+    return bool(weighted and weighted[True] > weighted[False])
+
+
 def in_edge(ln, page_h):
     return ln["bbox"][3] < page_h * EDGE or ln["bbox"][1] > page_h * (1 - EDGE)
 
@@ -310,21 +324,56 @@ def looks_like_mask_frame(data):
         return False
 
 
-def find_repeated_lines(doc, strip_nums, min_frac=0.2):
-    """Lines repeated in header/footer zones on many pages."""
+def find_repeated_lines(doc, strip_nums, min_frac=0.2, adjacent_pages=2):
+    """Find running headers/footers, including labels repeated within a chapter.
+
+    The original whole-book frequency threshold misses chapter-specific running
+    footers (for example, "INTRODUCTION" on two consecutive pages).  Those
+    labels are recognized by their repeated text and stable position at the
+    same page edge on adjacent pages, while ordinary body text is left alone.
+    """
     n = len(doc)
     counts = Counter()
-    for page in doc:
-        h = page.rect.height
+    local_positions = defaultdict(list)
+
+    for page_index, page in enumerate(doc):
+        h, w = page.rect.height, page.rect.width
         seen = set()
+        page_positions = set()
         for b in text_blocks(page):
             for ln in b["lines"]:
                 t = line_text(ln)
-                if t and len(t) <= 120 and in_edge(ln, h):
-                    seen.add((norm(t), int(ln["bbox"][1] / h * 25)))
+                if not t or len(t) > 120 or not in_edge(ln, h):
+                    continue
+                x0, y0, x1, y1 = ln["bbox"]
+                cy = (y0 + y1) / 2
+                side = "top" if cy < h / 2 else "bottom"
+                y_bucket = int(y0 / h * 25)
+                x_bucket = round(x0 / max(w, 1) * 20)
+                normalized = norm(t)
+                seen.add((normalized, y_bucket))
+                page_positions.add((normalized, side, y_bucket, x_bucket))
         counts.update(seen)
+        for key in page_positions:
+            local_positions[key].append(page_index)
+
     need = max(3, int(n * min_frac))
-    junk = {k[0] for k, c in counts.items() if c >= need}
+    junk = {key[0] for key, count in counts.items() if count >= need}
+
+    # A page-section footer can appear on only two or three pages in a long
+    # book, so also accept an exact edge label in a stable position on
+    # consecutive pages. This catches repeated footer labels without removing
+    # a phrase merely because it appears in different parts of the book.
+    for key, page_indexes in local_positions.items():
+        page_indexes = sorted(set(page_indexes))
+        run = 1
+        longest = 1
+        for previous, current in zip(page_indexes, page_indexes[1:]):
+            run = run + 1 if current == previous + 1 else 1
+            longest = max(longest, run)
+        if longest >= adjacent_pages:
+            junk.add(key[0])
+
     if not strip_nums:
         junk -= {"#", "page #"}
     return junk
@@ -766,6 +815,109 @@ def graphic_region_bbox(page, drawings):
     return region
 
 
+def curved_text_art_bbox(page, blocks, drawings, *, angle_threshold=8.0,
+                         min_glyphs=8):
+    """Find vector artwork whose curved labels PyMuPDF splits into glyph lines.
+
+    Some PDFs draw words along circular paths.  PyMuPDF then reports each
+    rotated letter as a separate text block/line.  Reflowing those fragments
+    produces unreadable strings (and the coloured vector sectors can be
+    mistaken for shaded callout boxes).  When a sufficiently large, compact
+    collection of short, rotated, bold labels sits over multiple filled vector
+    shapes, preserve that compact region as one image instead.
+
+    The detector is intentionally conservative: ordinary rotated paragraphs,
+    vertical page labels, and isolated symbols are not enough to trigger it.
+    """
+    glyphs = []
+    for block in blocks:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            label = re.sub(r"[^A-Za-z0-9]", "", line_text(line))
+            if not label or len(label) > 2 or not line_is_bold(line):
+                continue
+            if line_size(line) < 8:
+                continue
+            direction = line.get("dir", (1.0, 0.0))
+            try:
+                dx, dy = float(direction[0]), float(direction[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            angle = math.degrees(math.atan2(dy, dx))
+            # Treat text directions modulo 180 degrees; 0 means horizontal.
+            deviation = abs((angle + 90.0) % 180.0 - 90.0)
+            if deviation < angle_threshold:
+                continue
+            rect = fitz.Rect(line.get("bbox", (0, 0, 0, 0)))
+            if rect.is_empty or in_edge(line, page.rect.height):
+                continue
+            glyphs.append(rect)
+
+    if len(glyphs) < min_glyphs:
+        return None
+
+    # Curved labels may be separated into multiple spatial clusters by the
+    # deliberate gaps between words/segments (as in a three-part cycle
+    # diagram).  Use the combined compact glyph footprint; the associated
+    # vector shapes below provide the second signal that these fragments form
+    # one illustration rather than unrelated rotated text.
+    text_bounds = fitz.Rect(
+        min(r.x0 for r in glyphs), min(r.y0 for r in glyphs),
+        max(r.x1 for r in glyphs), max(r.y1 for r in glyphs),
+    )
+    if text_bounds.width < 55 or text_bounds.height < 55:
+        return None
+
+    # Include the coloured/vector shapes behind the labels.  Their centres
+    # should sit near the detected curved-text cluster, while top/bottom page
+    # furniture is explicitly excluded.
+    nearby = fitz.Rect(text_bounds)
+    nearby.x0 -= 55
+    nearby.y0 -= 55
+    nearby.x1 += 55
+    nearby.y1 += 55
+    art_drawings = []
+    filled_drawings = []
+    for drawing in drawings:
+        raw_rect = drawing.get("rect")
+        if raw_rect is None:
+            continue
+        rect = fitz.Rect(raw_rect)
+        if (rect.y1 <= 55 or rect.y0 >= page.rect.height - 45
+                or rect.width < 15 or rect.height < 15):
+            continue
+        center = fitz.Point((rect.x0 + rect.x1) / 2,
+                            (rect.y0 + rect.y1) / 2)
+        if nearby.contains(center):
+            art_drawings.append(rect)
+            if drawing.get("fill") is not None:
+                filled_drawings.append(rect)
+
+    # At least two filled shapes help distinguish actual vector artwork from
+    # ordinary rotated labels in the page margin.
+    if len(filled_drawings) < 2:
+        return None
+
+    all_rects = glyphs + art_drawings
+    # Keep the crop clear of the running blue page header immediately above
+    # some diagrams while retaining a small safety margin around the artwork.
+    pad = 4.0
+    region = fitz.Rect(
+        max(page.rect.x0, min(r.x0 for r in all_rects) - pad),
+        max(page.rect.y0, min(r.y0 for r in all_rects) - pad),
+        min(page.rect.x1, max(r.x1 for r in all_rects) + pad),
+        min(page.rect.y1, max(r.y1 for r in all_rects) + pad),
+    )
+    page_area = max(1.0, page.rect.width * page.rect.height)
+    ratio = (region.width * region.height) / page_area
+    if (region.width < page.rect.width * 0.15
+            or region.height < page.rect.height * 0.08
+            or ratio < 0.015 or ratio > 0.70):
+        return None
+    return region
+
+
 def render_region_image(page, region, store, *, compress, quality, max_w):
     """Render only a diagram/table region, leaving surrounding prose reflowable."""
     width = max(1.0, float(region.width))
@@ -899,7 +1051,9 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
       * ruled tables become native HTML tables;
       * artwork-heavy pages become a single page image;
       * mask/clip-path fragments are filtered out;
-      * tiny wide blue/banner graphics are no longer mistaken for scene breaks.
+      * tiny wide blue/banner graphics are no longer mistaken for scene breaks;
+      * curved-text diagrams are preserved as compact artwork crops instead of
+        being split into isolated letters or false shaded callout boxes.
     """
     items = []
     indent_min = body * 0.7
@@ -920,6 +1074,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             drawings = []
         tables = detect_tables(page, drawings) if preserve_layout else []
         graphic_region = None
+        curved_art_region = None
 
         if preserve_layout and use_images and should_rasterize_page(page, blocks, tables, drawings):
             key = render_page_image(page, store, compress=compress,
@@ -931,7 +1086,13 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             continue
 
         if preserve_layout and use_images and not tables:
-            graphic_region = graphic_region_bbox(page, drawings)
+            # Prefer a precise crop for diagrams whose curved labels are
+            # extracted as individual rotated glyphs; otherwise use the
+            # existing general vector-art region detector.
+            curved_art_region = curved_text_art_bbox(page, blocks, drawings)
+            graphic_region = curved_art_region
+            if graphic_region is None:
+                graphic_region = graphic_region_bbox(page, drawings)
 
         rects = shaded_rects(page, drawings)
         events = []
@@ -942,7 +1103,10 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             key = render_region_image(page, graphic_region, store,
                                       compress=compress, quality=quality, max_w=max_w)
             if key:
-                alt = page_text_summary(blocks, limit=600, clip=graphic_region)
+                if curved_art_region is not None:
+                    alt = f"Diagram with curved labels from PDF page {pno + 1}"
+                else:
+                    alt = page_text_summary(blocks, limit=600, clip=graphic_region)
                 # In PDF block-order mode, place the crop near the first block
                 # at its vertical position instead of forcing it to the top.
                 region_block = next(
@@ -1180,7 +1344,8 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             kind = None
             if size >= body * 1.6 and len(t) < 150:
                 kind = "h1"
-            elif size >= body * 1.25 and len(t) < 150:
+            elif (size >= body * 1.25 and len(t) < 150) or (
+                    line_is_bold(ln) and size >= body * 1.10 and len(t) < 150):
                 kind = "h2"
             if kind:
                 if items and items[-1][0] == kind and head_block == (pno, bi):

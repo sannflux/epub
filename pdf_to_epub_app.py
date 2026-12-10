@@ -932,18 +932,18 @@ def render_region_image(page, region, store, *, compress, quality, max_w):
                               quality=quality, max_w=max_w, kind="page")
 
 
-TOC_DOT_LEADER_RE = re.compile(r"(?:[.·•]\s*){5,}|(?:…\s*){2,}")
 TOC_PAGE_NUMBER_RE = re.compile(r"^\s*\d{1,4}[A-Za-z]?\s*$")
 
 
 def looks_like_contents_page(blocks, page_width, page_height):
-    """Recognise printed contents pages whose leaders/page numbers must not reflow.
+    """Recognise contents pages from a repeated right-aligned page-number column.
 
-    Leaders may be text glyphs or vector dots. Check repeated dot runs and
-    right-aligned page-number columns, including numbers extracted as separate
-    text blocks. A normal numbered list is unlikely to satisfy these signals.
+    Do not use ellipses or dotted leaders alone as a signal: fiction commonly
+    uses typographic ellipses (for example, ``……?``) in ordinary dialogue.
+    A contents page must have several page numbers aligned at the right edge,
+    paired with entry titles on the same baseline. This also supports PDFs that
+    extract each page number as a separate text block.
     """
-    leader_rows = set()
     aligned_number_rows = set()
     number_only_rows = []
     title_rows = []
@@ -958,9 +958,6 @@ def looks_like_contents_page(blocks, page_width, page_height):
             if not text or y1 < page_height * 0.06 or y0 > page_height * 0.94:
                 continue
             y = (line["bbox"][1] + line["bbox"][3]) / 2
-            if TOC_DOT_LEADER_RE.search(text):
-                leader_rows.add(round(y / y_tolerance))
-
             spans = [sp for sp in line.get("spans", [])
                      if (sp.get("text") or "").strip()]
             right_numbers = [sp for sp in spans
@@ -977,12 +974,8 @@ def looks_like_contents_page(blocks, page_width, page_height):
             elif len(text) > 2:
                 title_rows.append((y, line["bbox"][0]))
 
-    # Repeated visible dotted leaders are a strong contents-page signal.
-    if len(leader_rows) >= 2:
-        return True
-
-    # Some PDFs draw the leaders as vector dots, leaving only a right-aligned
-    # page-number span alongside each title in the text layer.
+    # A repeated right-aligned number/title pattern is a strong contents-page
+    # signal. Ellipses by themselves are deliberately ignored.
     if len(aligned_number_rows) >= 3:
         return True
 

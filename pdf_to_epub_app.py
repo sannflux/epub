@@ -51,6 +51,12 @@ def plain_of(markup):
     return unescape(re.sub(r"<[^>]+>", "", markup))
 
 
+def nice_title(s):
+    s = re.sub(r"[_-][0-9a-f]{32}(_\d+)?$", "", s)
+    s = re.sub(r"^\w+\.(info|com|net|org)[-_]", "", s)
+    return re.sub(r"[_\-]+", " ", s).strip()
+
+
 def pix_jpeg(pix, q=80):
     try:
         return pix.tobytes("jpeg", jpg_quality=q)
@@ -86,7 +92,7 @@ def prepare_image(data, ext):
 
 
 # ───────────────────────── PDF extraction ─────────────────────────
-def extract_pages(doc, want_images, sort, progress):
+def extract_pages(doc, want_images, sort, progress, tables=True):
     pages, store, img_pages = [], {}, collections.defaultdict(set)
     flags = fitz.TEXTFLAGS_DICT
     if not want_images:
@@ -100,6 +106,23 @@ def extract_pages(doc, want_images, sort, progress):
             d = page.get_text("dict", flags=flags, sort=sort)
         except Exception:
             d = {"blocks": []}
+        tbls, pos = [], {}
+        if tables:
+            try:
+                for t in page.find_tables().tables:
+                    rows = t.extract()
+                    if rows and len(rows) >= 2 and max(len(r) for r in rows) >= 2:
+                        tbls.append((t.bbox, rows))
+            except Exception:
+                tbls = []
+
+        def tbl_of(x0, y0, x1, y1):
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            for ti, ((bx0, by0, bx1, by1), _) in enumerate(tbls):
+                if bx0 - 1 <= cx <= bx1 + 1 and by0 - 1 <= cy <= by1 + 1:
+                    return ti
+            return None
+
         for b in d["blocks"]:
             if b["type"] == 0:
                 for ln in b["lines"]:
@@ -124,6 +147,10 @@ def extract_pages(doc, want_images, sort, progress):
                     total = sum(len(r[2]) for r in runs) or 1
                     main = max(runs, key=lambda r: len(r[2]))
                     x0, y0, x1, y1 = ln["bbox"]
+                    ti = tbl_of(x0, y0, x1, y1)
+                    if ti is not None:
+                        pos.setdefault(ti, len(items))
+                        continue
                     items.append(dict(
                         kind="line", page=pno, text=text, runs=runs, size=round(main[3], 1),
                         bold=sum(len(r[2]) for r in runs if r[1]) / total > 0.8,
@@ -131,12 +158,14 @@ def extract_pages(doc, want_images, sort, progress):
             elif b["type"] == 1 and want_images and b.get("image"):
                 x0, y0, x1, y1 = b["bbox"]
                 w, h = x1 - x0, y1 - y0
-                if w < 60 or h < 40 or w * h > 0.8 * W * H:  # icons / full-page scan backgrounds
+                if w < 60 or h < 40 or w * h > 0.8 * W * H or len(b["image"]) < 3000:  # icons / full-page scan backgrounds
                     continue
                 hsh = hashlib.md5(b["image"]).hexdigest()
                 store.setdefault(hsh, (b["image"], b.get("ext", "png")))
                 img_pages[hsh].add(pno)
                 items.append(dict(kind="img", page=pno, hash=hsh, y0=y0, y1=y1))
+        for ti in sorted(pos, key=lambda k: (pos[k], k), reverse=True):
+            items.insert(pos[ti], dict(kind="table", page=pno, rows=tbls[ti][1]))
         pages.append(dict(items=items, W=W, H=H))
         progress((pno + 1) / n, f"Reading page {pno + 1} of {n}…")
     return pages, store, img_pages
@@ -175,7 +204,7 @@ def strip_furniture(pages, body):
             if it["kind"] == "line" and in_margin(it, p["H"]):
                 seen.add(key(it))
         cnt.update(seen)
-    thr = max(3, int(0.25 * n))
+    thr = max(3, min(int(0.25 * n), 5))  # chapter-specific running heads repeat only ~5-30x
     pn = re.compile(r"^[\W_]*(\d{1,4}|[ivxl]{1,6}|page\s+\d+(\s+of\s+\d+)?)[\W_]*$", re.I)
     for p in pages:
         keep = []
@@ -327,6 +356,10 @@ def build_blocks(pages, body, classify, drop_hashes, use_i, use_b):
                 blocks.append(dict(k="img", hash=it["hash"], page=pno))
                 continue
 
+            if it["kind"] == "table":
+                flush()
+                blocks.append(dict(k="table", rows=it["rows"], page=pno))
+                continue
             l, t = it, it["text"]
             letters = re.sub(r"\W", "", t)
             if len(letters) == 1 and len(t) <= 3 and letters.isalpha() and l["size"] >= 1.8 * body:
@@ -345,7 +378,7 @@ def build_blocks(pages, body, classify, drop_hashes, use_i, use_b):
                 lvl, split = hv
                 last = blocks[-1] if blocks else None
                 if (last and last["k"] == "h" and last["page"] == pno
-                        and 0 <= l["y0"] - last["y1"] < 2.5 * l["size"]
+                        and -0.5 * l["size"] <= l["y0"] - last["y1"] < 2.5 * l["size"]
                         and (last["level"] == lvl
                              or (last["level"] == 1 and CHNUM.match(last["text"])))):
                     sep = " — " if CHNUM.match(last["text"]) else " "
@@ -409,6 +442,8 @@ def chapters_from_toc(blocks, toc, depth, n):
             out.append(dict(title="Front Matter", blocks=grp))
     for k, (pg, title) in enumerate(starts):
         grp = take(starts[k + 1][0] if k + 1 < len(starts) else n)
+        if norm(title) in ("toc", "contents", "table of contents"):
+            continue  # dotted-leader page; the reader has its own TOC
         drop_dup_title(grp, title)
         out.append(dict(title=title, blocks=grp))
     return out
@@ -483,6 +518,9 @@ p.small { font-size: .85em; }
 img { max-width: 100%; height: auto; }
 .fig { text-align: center; margin: 1em 0; page-break-inside: avoid; }
 .pg { text-align: center; margin: 0; }
+table { border-collapse: collapse; width: 100%; font-size: .8em; margin: 1em 0; }
+th, td { border: 1px solid #888; padding: .25em .35em; text-align: left; vertical-align: top; text-indent: 0; }
+th { font-weight: bold; }
 """
 FICTION_CSS = """
 p { margin: 0; text-indent: 1.4em; }
@@ -502,6 +540,19 @@ def block_xhtml(b, img_src):
         tag = "h2" if b["level"] <= 2 else "h3"
         text = esc(re.sub(r"\s+", " ", b["text"]).strip())
         return f"<{tag}>{text}</{tag}>"
+    if k == "table":
+        rows = [[esc(re.sub(r"\s+", " ", clean(c or "")).strip()) for c in r] for r in b["rows"]]
+        rows = [r for r in rows if any(r)]
+        if not rows:
+            return ""
+        w = max(len(r) for r in rows)
+        out = ["<table>"]
+        for i, r in enumerate(rows):
+            tag = "th" if i == 0 else "td"
+            r = r + [""] * (w - len(r))
+            out.append("<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in r) + "</tr>")
+        out.append("</table>")
+        return "\n".join(out)
     src = img_src(b["hash"])
     if not src:
         return ""
@@ -585,7 +636,7 @@ def convert(doc, o, progress):
             progress(0.7 * (p + 1) / n, f"Rendering page {p + 1} of {n}…")
     else:
         pages, store, img_pages = extract_pages(
-            doc, o["images"], o["sort"], lambda f, m: progress(0.55 * f, m))
+            doc, o["images"], o["sort"], lambda f, m: progress(0.55 * f, m), o["tables"])
         if not any(True for _ in lines_of(pages)):
             raise ValueError("No selectable text found. This looks like a scanned PDF — "
                              "use “Page images” mode.")
@@ -659,7 +710,10 @@ def main():
         st.warning("This looks like a scanned PDF (no selectable text). Auto mode will use "
                    "page images — text-based EPUB would need OCR first (e.g. `ocrmypdf`).")
 
-    title = st.text_input("Title", meta0.get("title") or os.path.splitext(up.name)[0], key=f"t{fkey}")
+    mt = meta0.get("title") or ""
+    if not mt.strip() or re.search(r"\.(com|info|net|org)\b|[_]", mt):
+        mt = nice_title(os.path.splitext(up.name)[0])
+    title = st.text_input("Title", mt, key=f"t{fkey}")
     author = st.text_input("Author", meta0.get("author") or "Unknown", key=f"a{fkey}")
     lang = st.text_input("Language code", "en", help="en, id, es, fr, de, …", key=f"l{fkey}")
     kind = st.radio("Book type", ["Fiction", "Non-fiction"], horizontal=True,
@@ -678,6 +732,7 @@ def main():
             depth = st.select_slider("Bookmark depth", [1, 2, 3], value=auto_depth(toc, n))
         images = st.checkbox("Keep images / figures", True)
         clean_hf = st.checkbox("Remove headers, footers & page numbers", True)
+        tables = st.checkbox("Detect tables (slower, keeps tables as real tables)", True)
         sort = st.checkbox("Sort text by position (try if the text order is scrambled)", False)
         dpi = st.slider("Page-image quality (dpi)", 80, 200, 130)
         cover_first = st.checkbox("Use first page as cover", True)
@@ -688,7 +743,7 @@ def main():
             mode={"Auto": "auto", "Reflowable text": "text", "Page images": "images"}[mode],
             split={"Auto": "auto", "PDF bookmarks": "bookmarks", "Detected headings": "headings",
                    "Every N pages": "pages"}[split],
-            per=int(per), depth=depth, images=images, clean=clean_hf, sort=sort, dpi=dpi,
+            per=int(per), depth=depth, images=images, tables=tables, clean=clean_hf, sort=sort, dpi=dpi,
             cover_first=cover_first, cover_upload=cover_upload, scanned=scanned,
             style="fiction" if kind == "Fiction" else "nonfiction",
             meta=dict(title=title.strip() or "Untitled", author=author.strip() or "Unknown",

@@ -1,7 +1,7 @@
 """PDF -> EPUB converter (Streamlit), layout-aware edition.
 
 Run:
-    streamlit run app.py
+    streamlit run pdf_to_epub_fixed_v3.py
 
 Install:
     python -m pip install -r requirements.txt
@@ -16,6 +16,7 @@ cell extraction would lose data or reading order.
 
 import hashlib
 import io
+import logging
 import math
 import re
 import uuid
@@ -38,6 +39,8 @@ except ImportError:  # dependency-free EPUB writer fallback
     from simple_epub import epub
 
 from PIL import Image
+
+log = logging.getLogger(__name__)
 
 
 TERMINAL = tuple('.!?:;"\'”’»)…]')
@@ -407,6 +410,8 @@ def detect_tables(page, drawings=None):
                 good.append(table)
         return good
     except Exception:
+        log.warning("Table detection failed on page %s", getattr(page, "number", "?"),
+                    exc_info=True)
         return []
 
 
@@ -515,7 +520,22 @@ def _repair_merged_day_row(page, table, row_index, raw_row):
     return data_row, [title] + [""] * (cols - 1)
 
 
+# Per-page cache of cleaned table rows. Holding the table object in the value
+# keeps it alive, so its id() can't be reused while the entry exists.
+_ROWS_CACHE = {}
+
+
 def table_rows(table, page=None):
+    """Cached wrapper: extraction and repair run once per table per page."""
+    entry = _ROWS_CACHE.get(id(table))
+    if entry is None or entry[0] is not table:
+        entry = (table, _table_rows_uncached(table, page))
+        _ROWS_CACHE[id(table)] = entry
+    # Callers mutate rows (padding, blanking gutters), so hand out copies.
+    return [row[:] for row in entry[1]]
+
+
+def _table_rows_uncached(table, page=None):
     """Clean PyMuPDF cells, repairing merged day headers where possible."""
     try:
         raw = [list(row or []) for row in (table.extract() or [])]
@@ -1039,7 +1059,8 @@ def should_rasterize_page(page, blocks, tables, drawings):
 
 def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                    use_images, strip_nums, junk, extra, compress, quality,
-                   max_w, sort_blocks, preserve_layout=True, progress=None):
+                   max_w, sort_blocks, preserve_layout=True, progress=None,
+                   progress_base=0, progress_total=None):
     """Return ordered (kind, content) items for pages [start, end).
 
     Added in this revision:
@@ -1068,6 +1089,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             drawings = page.get_drawings()
         except Exception:
             drawings = []
+        _ROWS_CACHE.clear()
         tables = detect_tables(page, drawings) if preserve_layout else []
         graphic_region = None
         curved_art_region = None
@@ -1384,10 +1406,12 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             body_full = bool(right) and x1 >= right - 6
 
         if progress:
-            done = (pno - start + 1) / max(1, end - start)
+            total = progress_total or max(1, end - start)
+            done = (progress_base + pno - start + 1) / max(1, total)
             progress.progress(min(0.88, 0.88 * done),
                               text=f"Reading PDF page {pno + 1}/{len(doc)}")
 
+    _ROWS_CACHE.clear()
     return items
 
 
@@ -1547,8 +1571,12 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
         # The cover is already represented by cover.jpg/png; remove page 1 from
         # the body only when doing so will not erase the book's only chapter.
         first_title, first_s, first_e = plan[0]
-        if first_s == 0 and first_e > 1:
-            plan = [(first_title, 1, first_e)] + plan[1:]
+        if first_s == 0:
+            if first_e > 1:
+                plan = [(first_title, 1, first_e)] + plan[1:]
+            elif len(plan) > 1:
+                # The first chapter is only the cover page; drop it entirely.
+                plan = plan[1:]
 
     if not plan:
         raise ValueError("The PDF contains only a cover page after applying the selected options.")
@@ -1557,23 +1585,29 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
     store, built, total_chars = {}, [], 0
     table_count = 0
     raster_pages = 0
+    progress_total = sum(e - s for _, s, e in plan)
+    progress_base = 0
     for i, (ctitle, s, e) in enumerate(plan, 1):
-        before = len(store)
         items = pages_to_items(doc, s, e, body, margin, right, indent_style,
                                store, use_images, strip_nums, junk, extra,
                                compress, quality, max_w, sort_blocks,
-                               preserve_layout, progress)
+                               preserve_layout, progress,
+                               progress_base, progress_total)
+        progress_base += e - s
         total_chars += sum(item_len(it) for it in items)
         table_count += sum(it[1].count("<table") for it in items if it[0] == "table")
         raster_pages += sum(1 for it in items if it[0] in ("pageimg", "regionimg"))
         built.append((ctitle, items))
         if progress:
-            progress.progress(0.88 + 0.02 * i / len(plan),
+            # Stay on the page-based scale (0..0.88) so the bar never jumps
+            # ahead and then back as the next chapter's pages are read.
+            progress.progress(min(0.88, 0.88 * progress_base / max(1, progress_total)),
                               text=f"Prepared chapter {i}/{len(plan)}")
 
     # Repeated inline assets are usually logos or watermarks. Never remove
     # page-art images, which are deliberately generated per page.
-    need = max(4, int(len(doc) * 0.2))
+    # Floor of 6 so a legitimately reused picture in a short PDF isn't dropped.
+    need = max(6, int(len(doc) * 0.2))
     bad_imgs = {k for k, v in store.items()
                 if v.get("kind") != "page" and v["count"] >= need}
     images, names = [], {}
@@ -1641,6 +1675,25 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
     return buf.getvalue(), stats
 
 
+def _inspect_pdf(identity, name, _pdf_bytes):
+    """Cheap-to-reuse facts about an uploaded PDF (cached by upload identity)."""
+    sha = hashlib.sha256(_pdf_bytes).hexdigest()
+    with fitz.open(stream=_pdf_bytes, filetype="pdf") as doc:
+        page_count = len(doc)
+        meta = dict(doc.metadata or {})
+        guessed = guess_cover_title(doc, name.rsplit(".", 1)[0])
+        has_bookmarks = any(level == 1 and 1 <= page <= page_count
+                            for level, _title, page in doc.get_toc())
+    return {"sha": sha, "meta": meta, "guessed": guessed,
+            "page_count": page_count, "has_bookmarks": has_bookmarks}
+
+
+# The leading underscore on _pdf_bytes tells Streamlit not to hash the bytes;
+# `identity` (the upload's file_id) is the cache key instead.
+inspect_pdf = (st.cache_data(show_spinner=False, max_entries=2)(_inspect_pdf)
+               if st is not None else _inspect_pdf)
+
+
 def main():
     st.set_page_config(page_title="PDF to EPUB Converter", page_icon="📚", layout="centered")
     st.title("📚 PDF → EPUB Converter")
@@ -1659,25 +1712,24 @@ def main():
         return
 
     pdf_bytes = up.getvalue()
-    file_key = (up.name, hashlib.sha256(pdf_bytes).hexdigest())
+    # Hashing and metadata reads are cached so widget tweaks (which rerun the
+    # whole script) don't re-hash and re-open the PDF each time.
+    identity = getattr(up, "file_id", None) or (up.name, up.size)
+    try:
+        info = inspect_pdf(identity, up.name, pdf_bytes)
+    except Exception as ex:
+        st.error(f"I couldn't open this PDF: {ex}")
+        return
+    meta = info["meta"]
+    guessed = info["guessed"]
+    page_count = info["page_count"]
+    has_bookmarks = info["has_bookmarks"]
+
+    file_key = (up.name, info["sha"])
     file_token = file_key[1][:12]
     if st.session_state.get("epub_key") != file_key:
         st.session_state.pop("epub", None)
         st.session_state["epub_key"] = file_key
-
-    try:
-        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-            meta = doc.metadata or {}
-            guessed = guess_cover_title(doc, up.name.rsplit(".", 1)[0])
-            page_count = len(doc)
-            toc = doc.get_toc()
-            has_bookmarks = any(
-                level == 1 and 1 <= page <= page_count
-                for level, _title, page in toc
-            )
-    except Exception as ex:
-        st.error(f"I couldn't open this PDF: {ex}")
-        return
 
     st.caption(f"**File:** {up.name}  ·  **Pages:** {page_count}  ·  **Size:** {len(pdf_bytes) / 1_000_000:.1f} MB")
 

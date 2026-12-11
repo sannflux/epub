@@ -629,40 +629,38 @@ def _looks_like_header(row):
 def table_needs_page_raster(table, page=None):
     """Flag a table whose extracted cells are too damaged to trust.
 
-    Very wide grids and tables whose borders were lost are more faithfully
-    preserved as a page image than as a misleading HTML table.  Regular
-    tables still become native, reflowable EPUB tables.
+    Tables are judged after splitting side-by-side grids at their gutters, so
+    only a grid that is still too wide for a phone, or whose borders were
+    lost, falls back to a page image.
     """
     try:
-        col_count = int(getattr(table, "col_count", 0) or 0)
-        rows = table_rows(table, page)
+        sections = table_groups(table, page)
     except Exception:
         return True
-    if not rows:
+    if not sections:
         return False
 
-    # Too many columns to read on a phone, and side-by-side grids usually have
-    # unreliable borders and reading order.
-    if col_count >= 8:
-        return True
-
-    # Column labels swallowed into one cell: a cell made of three or more
-    # words that each also appear as a stand-alone cell elsewhere in the table.
-    singles = {c.lower() for row in rows for c in _cells(row)
-               if len(c.split()) == 1 and len(c) >= 3}
-    for row in rows[:5]:
-        for cell in _cells(row):
-            words = cell.lower().split()
-            if len(words) >= 3 and sum(w in singles for w in words) >= 3:
-                return True
-
-    # A title band should be followed by a header-like row.  If it is followed
-    # by data, a border was lost and the writer would promote data to a header.
-    if col_count >= 3 and len(rows) >= 2 and is_title_row(rows[0]):
-        nxt = rows[1]
-        if not is_title_row(nxt) and not _looks_like_header(nxt):
+    for rows in sections:
+        col_count = max((len(r) for r in rows), default=0)
+        if col_count >= 8:
             return True
 
+        # Column labels swallowed into one cell: a cell of three or more words
+        # that each also appear as a stand-alone cell elsewhere.
+        singles = {c.lower() for row in rows for c in _cells(row)
+                   if len(c.split()) == 1 and len(c) >= 3}
+        for row in rows[:5]:
+            for cell in _cells(row):
+                words = cell.lower().split()
+                if len(words) >= 3 and sum(w in singles for w in words) >= 3:
+                    return True
+
+        # A title band must be followed by a header-like row; data right after
+        # it means a border was lost and a data row would become the header.
+        if col_count >= 3 and len(rows) >= 2 and is_title_row(rows[0]):
+            nxt = rows[1]
+            if not is_title_row(nxt) and not _looks_like_header(nxt):
+                return True
     return False
 
 
@@ -705,14 +703,71 @@ def split_table_sections(rows):
     return sections or [rows]
 
 
-def table_groups(table, page=None):
-    """Split side-by-side grids, then split each column into individual days.
+def _blank_columns(rows, cols):
+    return [j for j in range(cols)
+            if all(not str(r[j] or "").strip() for r in rows)]
 
-    Some PDF program pages are encoded as one 11-column grid: a 5-column
-    program, an empty gutter, then another 5-column program. On subsequent
-    rows those same columns contain Day 1/Day 2, Day 3/Day 4, etc. Splitting
-    the two columns and then the repeated day bands lets us interleave every
-    day in logical order and gives each day its own phone-readable table.
+
+def _column_spans(table, cols):
+    """x-extent of every column, or None when it can't be read reliably."""
+    try:
+        spans = [None] * cols
+        for row in table.rows:
+            cells = list(row.cells)
+            if len(cells) != cols:
+                return None
+            for j, c in enumerate(cells):
+                if c and spans[j] is None:
+                    spans[j] = (c[0], c[2])
+        return spans
+    except Exception:
+        return None
+
+
+def _is_spacer(page, table, span):
+    """A blank column is a spacer (not a gutter) when a line of text runs
+    across it, such as a 'Day 1 - Lower' title spanning two cells."""
+    if page is None or span is None:
+        return False
+    x0, x1 = span
+    bx0, by0, bx1, by1 = table.bbox
+    try:
+        for b in page.get_text("dict", sort=False)["blocks"]:
+            if b.get("type") != 0:
+                continue
+            for ln in b.get("lines", []):
+                lx0, ly0, lx1, ly1 = ln["bbox"]
+                if ly1 < by0 or ly0 > by1 or lx1 < bx0 or lx0 > bx1:
+                    continue
+                if lx0 < x0 - 0.5 and lx1 > x1 + 0.5 and line_text(ln):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _drop_spacers(group, spacer_cols_local):
+    """Remove spacer columns, joining title text that straddled them."""
+    out = [r[:] for r in group]
+    for j in sorted(spacer_cols_local, reverse=True):
+        for r in out:
+            left = str(r[j - 1] or "").strip() if j > 0 else ""
+            right = str(r[j + 1] or "").strip() if j + 1 < len(r) else ""
+            filled = sum(1 for c in r if str(c or "").strip())
+            if left and right and filled <= 2 and 0 < j < len(r) - 1:
+                r[j - 1] = left + " " + right
+                r[j + 1] = ""
+        for r in out:
+            del r[j]
+    return out
+
+
+def table_groups(table, page=None):
+    """Split side-by-side grids at true gutters, then split tall grids into
+    their repeated title bands.
+
+    A blank column is a gutter between two tables unless a line of text runs
+    across it (then it is only a spacer inside one table and is dropped).
     """
     rows = table_rows(table, page)
     if not rows:
@@ -723,22 +778,35 @@ def table_groups(table, page=None):
     for row in rows:
         row.extend([""] * (cols - len(row)))
 
-    groups = [rows]
-    for sep in range(2, cols - 2):
-        blank_fraction = sum(not str(row[sep] or "").strip() for row in rows) / max(1, len(rows))
-        if blank_fraction >= 0.70:
-            # The gutter should be blank. Any extracted text there is usually
-            # a duplicated neighbouring cell or a PDF clipping artefact.
-            for row in rows:
-                row[sep] = ""
-            left = [row[:sep] for row in rows]
-            right = [row[sep + 1:] for row in rows]
-            candidates = [g for g in (left, right)
-                          if max((len(r) for r in g), default=0) >= 2
-                          and any(any(str(c or "").strip() for c in r) for r in g)]
-            if len(candidates) == 2:
-                groups = candidates
-                break
+    blank = _blank_columns(rows, cols)
+    spans = _column_spans(table, cols) if blank else None
+    gutters, spacers = [], []
+    for j in blank:
+        if j == 0 or j == cols - 1:
+            gutters.append(j)
+        elif spans is not None and _is_spacer(page, table, spans[j]):
+            spacers.append(j)
+        else:
+            gutters.append(j)
+
+    bounds, prev = [], 0
+    for g in gutters:
+        if g > prev:
+            bounds.append((prev, g))
+        prev = g + 1
+    if prev < cols:
+        bounds.append((prev, cols))
+
+    groups = []
+    for lo, hi in bounds:
+        part = [r[lo:hi] for r in rows]
+        local = [j - lo for j in spacers if lo <= j < hi]
+        part = _drop_spacers(part, local) if local else part
+        if part and max(len(r) for r in part) >= 2 and any(
+                any(str(c or "").strip() for c in r) for r in part):
+            groups.append(part)
+    if not groups:
+        groups = [rows]
 
     sections = []
     for group in groups:

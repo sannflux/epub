@@ -57,10 +57,12 @@ MONO_HINT = ("mono", "courier", "consolas", "typewriter")
 BOX_PAD = 22
 LABEL = re.compile(r"^[A-Z][\w' ]{0,40}:\s")
 PAGE_NUM = re.compile(r"(page\s*)?\d{1,4}", re.I)
+REFERENCE_HEADING = re.compile(r"^(?:references|bibliography|works cited)\s*$", re.I)
+REFERENCE_START = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s+\S")
 
 CSS = """\
-body { line-height: 1.5; }
-p { margin: 0 0 0.8em 0; text-align: left; }
+body { line-height: 1.4; }
+p { margin: 0 0 0.5em 0; text-align: left; }
 h1, h2 { text-align: center; line-height: 1.2; margin: 1.2em 0 0.6em 0;
          page-break-after: avoid; }
 img { max-width: 100%; height: auto; }
@@ -1053,6 +1055,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
     box_state = None
     body_full = False
     head_block = None
+    in_references = False
 
     for pno in range(start, end):
         page = doc[pno]
@@ -1341,10 +1344,15 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                     line_is_bold(ln) and size >= body * 1.10 and len(t) < 150):
                 kind = "h2"
             if kind:
+                heading_text = plain(html).strip()
                 if items and items[-1][0] == kind and head_block == (pno, bi):
-                    items[-1] = (kind, items[-1][1] + " " + plain(html))
+                    items[-1] = (kind, items[-1][1] + " " + heading_text)
                 else:
-                    items.append((kind, plain(html)))
+                    items.append((kind, heading_text))
+                # Reference lists use a hanging indent: wrapped lines are
+                # indented, but they still belong to the preceding numbered
+                # citation. Keep this mode until the next heading.
+                in_references = bool(REFERENCE_HEADING.match(heading_text))
                 head_block = (pno, bi)
                 body_full = False
                 continue
@@ -1355,7 +1363,12 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             join = False
             if prev is not None and prev[0] == "p":
                 pt = plain(prev[1])
-                if indent_style:
+                if in_references:
+                    # A numbered citation starts a new paragraph; all other
+                    # lines in this section are wrapped continuation lines,
+                    # including lines that begin with a hanging indent.
+                    join = not bool(REFERENCE_START.match(plain(html)))
+                elif indent_style:
                     if indented:
                         join = False
                     elif not first:

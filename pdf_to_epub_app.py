@@ -1,7 +1,7 @@
 """PDF -> EPUB converter (Streamlit), layout-aware general-purpose edition.
 
 Run:
-    streamlit run pdf_to_epub_fixed_v4.py
+    streamlit run pdf_to_epub_google_play_books_v7.py
 
 Install:
     python -m pip install streamlit PyMuPDF Pillow EbookLib
@@ -278,17 +278,80 @@ def text_blocks(page, **kw):
             if b.get("type") == 0]
 
 
+def _text_highlight_rects(page, drawings=None, blocks=None):
+    """Identify thin filled rectangles that sit directly behind text lines.
+
+    PDF highlighter annotations are commonly exported as one small filled
+    rectangle per line (or per highlighted fragment). They are decorations,
+    not callout containers or illustrations. Treating them as layout objects
+    breaks paragraphs and can cause whole passages to be rasterized. This
+    detector uses geometry and text overlap rather than a particular color,
+    so it also works with yellow, orange, green, and other highlight colors.
+    """
+    try:
+        drawings = drawings if drawings is not None else page.get_drawings()
+        blocks = blocks if blocks is not None else text_blocks(page)
+    except Exception:
+        return []
+
+    text_lines = []
+    for block in blocks:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            if not line_text(line):
+                continue
+            box = fitz.Rect(line.get("bbox", (0, 0, 0, 0)))
+            if box.is_empty or box.height <= 0:
+                continue
+            text_lines.append(box)
+
+    highlights = []
+    for drawing in drawings:
+        if not drawing.get("fill") or drawing.get("rect") is None:
+            continue
+        rect = fitz.Rect(drawing["rect"])
+        if rect.is_empty or rect.height <= 0:
+            continue
+        # A text highlight is a long, shallow shape, not a paragraph-sized box.
+        if rect.width / max(rect.height, 0.1) < 4.5:
+            continue
+        matched = False
+        for line_box in text_lines:
+            height_ratio = rect.height / max(line_box.height, 0.1)
+            if not 0.55 <= height_ratio <= 1.65:
+                continue
+            overlap_y = max(0.0, min(rect.y1, line_box.y1) - max(rect.y0, line_box.y0))
+            overlap_x = max(0.0, min(rect.x1, line_box.x1) - max(rect.x0, line_box.x0))
+            y_coverage = overlap_y / max(0.1, min(rect.height, line_box.height))
+            x_coverage = overlap_x / max(0.1, min(rect.width, line_box.width))
+            if y_coverage >= 0.62 and x_coverage >= 0.50:
+                matched = True
+                break
+        if matched:
+            highlights.append(rect)
+    return highlights
+
+
 def shaded_rects(page, drawings=None):
-    """Filled, non-white rectangles that look like text/system boxes."""
+    """Filled, non-white rectangles that look like genuine text containers.
+
+    Excludes line-height text highlights. Those must not turn individual
+    highlighted lines into separate box paragraphs.
+    """
     out, seen = [], set()
     try:
         drawings = drawings if drawings is not None else page.get_drawings()
+        highlight_rects = _text_highlight_rects(page, drawings=drawings)
     except Exception:
         return out
     w = page.rect.width
     for d in drawings:
-        fill, r = d.get("fill"), d.get("rect")
-        if not fill or r is None:
+        fill, raw_rect = d.get("fill"), d.get("rect")
+        if not fill or raw_rect is None:
+            continue
+        r = fitz.Rect(raw_rect)
+        if any(r == hr for hr in highlight_rects):
             continue
         if ((len(fill) in (1, 3) and min(fill) >= 0.97)
                 or (len(fill) == 4 and max(fill) <= 0.03)):
@@ -682,11 +745,16 @@ def graphic_region_bbox(page, drawings, blocks=None):
     """
     page_rect = page.rect
     candidates = []
+    # Ignore highlight bars behind text. Otherwise several highlighted lines
+    # can be merged into a fake diagram region and rasterize nearby paragraphs.
+    highlight_rects = _text_highlight_rects(page, drawings=drawings, blocks=blocks)
     for drawing in drawings:
         raw = drawing.get("rect")
         if raw is None:
             continue
         rect = fitz.Rect(raw)
+        if any(rect == hr for hr in highlight_rects):
+            continue
         if rect.is_empty:
             # A path may be a single horizontal or vertical line.
             rect = fitz.Rect(rect.x0 - 2, rect.y0 - 2, rect.x1 + 2, rect.y1 + 2)
@@ -1028,7 +1096,9 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
       * mask/clip-path fragments are filtered out;
       * compact vector diagrams and their labels are preserved as artwork;
       * unreliable tables are preserved as local images without rasterizing
-        the surrounding prose.
+        the surrounding prose;
+      * line-shaped PDF text highlights remain decorations, not fake boxes
+        or diagram regions.
     """
     items = []
     indent_min = body * 0.7
@@ -1416,6 +1486,7 @@ def merge_numbered_paragraphs(items):
     PDF extraction often places a list marker in its own text block and splits
     the following sentence across several blocks. Reconnect only runs with at
     least two sequential markers; isolated numbered prose remains unchanged.
+    A completed item is not allowed to absorb the next independent paragraph.
     """
     def marker(item):
         if not item or item[0] != "p":
@@ -1449,6 +1520,16 @@ def merge_numbered_paragraphs(items):
             while cursor < len(items) and items[cursor][0] == "p":
                 following = marker(items[cursor])
                 if following is not None:
+                    break
+                # Do not absorb the next independent paragraph into the list
+                # item just because it follows immediately in PDF block order.
+                # Wrapped continuations normally follow an incomplete line or
+                # begin with a lowercase character. A completed sentence
+                # followed by a new uppercase paragraph is a paragraph break.
+                current_text = plain(body).rstrip()
+                next_text = plain(items[cursor][1]).lstrip()
+                if (current_text.endswith(tuple('.!?…'))
+                        and next_text[:1].isupper()):
                     break
                 body = join_lines(body, items[cursor][1]) if body else items[cursor][1]
                 cursor += 1

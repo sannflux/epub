@@ -150,6 +150,49 @@ def line_is_bullet(ln):
     return any(_is_symbol_bullet_span(sp) for sp in ln.get("spans", []))
 
 
+def bullet_text_anchor(ln):
+    """Return the x-coordinate where a bullet's text (not its marker) begins."""
+    for sp in ln.get("spans", []):
+        if _is_symbol_bullet_span(sp) or not (sp.get("text") or "").strip():
+            continue
+        bbox = sp.get("bbox")
+        if bbox and len(bbox) >= 4:
+            return float(bbox[0])
+    return float(ln.get("bbox", (0, 0, 0, 0))[0])
+
+
+def bullet_sentence_finished(value):
+    """Whether a bullet line looks like the end of its sentence/item."""
+    value = plain(value).rstrip()
+    return bool(re.search(r"[.!?…][\"'”’)]*$", value))
+
+
+def is_cross_block_bullet_continuation(ln, state, page_number, body_size):
+    """Recognise a wrapped bullet line emitted as a separate PDF text block.
+
+    This relies on alignment and vertical proximity rather than any book-,
+    language-, or font-specific wording. The previous line must still be
+    incomplete, and the new line must start at the bullet's text column.
+    """
+    if not state or not state.get("open") or state.get("page") != page_number:
+        return False
+    bbox = ln.get("bbox")
+    if not bbox or len(bbox) < 4:
+        return False
+    x0, y0, _, _ = map(float, bbox)
+    tolerance = max(5.0, body_size * 0.55)
+    if abs(x0 - state["anchor"]) > tolerance:
+        return False
+    gap = y0 - state["bottom"]
+    max_gap = max(body_size * 1.8, state["height"] * 1.7)
+    if gap < -3.0 or gap > max_gap:
+        return False
+    # A substantially larger line is more likely to be a heading.
+    if line_size(ln) > body_size * 1.22:
+        return False
+    return True
+
+
 def line_text(ln):
     # Omit a recognized bullet glyph; pages_to_items emits a semantic bullet.
     parts = [sp["text"] for sp in ln.get("spans", [])
@@ -1091,23 +1134,28 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             events.sort(key=lambda ev: (ev[2], ev[0], ev[1]))
 
         seen_blocks = set()
+        bullet_state = None
         for _, _, _, etype, payload in events:
             if etype == "table":
                 items.append(("table", payload))
                 box_state, body_full, head_block = None, False, None
+                bullet_state = None
                 continue
             if etype == "regionimg":
                 items.append(("regionimg", payload))
                 box_state, body_full, head_block = None, False, None
+                bullet_state = None
                 continue
             if etype == "sep":
                 if not (items and items[-1][0] == "sep"):
                     items.append(("sep", None))
                 box_state, body_full = None, False
+                bullet_state = None
                 continue
             if etype == "img":
                 items.append(("img", payload))
                 box_state, body_full = None, False
+                bullet_state = None
                 continue
             if etype != "line":
                 continue
@@ -1134,6 +1182,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
 
             # ---- shaded box (system window) ----
             if r is not None:
+                bullet_state = None
                 key = (pno, rid)
                 same = (box_state is not None and items
                         and items[-1][0] == "box"
@@ -1162,12 +1211,31 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             # ---- semantic bullet lists ----
             if line_is_bullet(ln):
                 items.append(("bullet", html))
+                y0_line, y1_line = float(ln["bbox"][1]), float(ln["bbox"][3])
+                bullet_state = {
+                    "page": pno,
+                    "anchor": bullet_text_anchor(ln),
+                    "bottom": y1_line,
+                    "height": max(1.0, y1_line - y0_line),
+                    "open": not bullet_sentence_finished(html),
+                }
                 body_full = False
                 continue
             if not first and items and items[-1][0] == "bullet":
                 items[-1] = ("bullet", join_lines(items[-1][1], html))
+                if bullet_state:
+                    bullet_state["bottom"] = float(ln["bbox"][3])
+                    bullet_state["open"] = not bullet_sentence_finished(html)
                 body_full = False
                 continue
+            if (first and items and items[-1][0] == "bullet"
+                    and is_cross_block_bullet_continuation(ln, bullet_state, pno, body)):
+                items[-1] = ("bullet", join_lines(items[-1][1], html))
+                bullet_state["bottom"] = float(ln["bbox"][3])
+                bullet_state["open"] = not bullet_sentence_finished(html)
+                body_full = False
+                continue
+            bullet_state = None
 
             # ---- monospace (forum comments, chat) ----
             font = line_font(ln)

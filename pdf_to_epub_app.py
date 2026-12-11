@@ -70,12 +70,20 @@ h1, h2 { text-align: center; line-height: 1.2; margin: 1.2em 0 0.6em 0;
          page-break-after: avoid; }
 img { max-width: 100%; height: auto; }
 p.sep { text-align: center; margin: 1.2em 0; letter-spacing: 0.4em; }
-div.box { margin: 1em 0; padding: 0.5em 0.8em;
-          background-color: rgba(128, 128, 128, 0.18);
-          border-left: 3px solid rgba(128, 128, 128, 0.7);
-          font-family: sans-serif; font-size: 0.92em; }
-div.box p { margin: 0 0 0.25em 0; text-align: left;
-            padding-left: 1.2em; text-indent: -1.2em; }
+div.box { margin: 1em 0; padding: 0.65em 0.8em;
+          background-color: #eeeeee; border-left: 3px solid #888888;
+          font-family: sans-serif; font-size: 0.94em; }
+div.box p { margin: 0 0 0.55em 0; padding: 0; text-align: left;
+            text-indent: 0; }
+div.box p:last-child { margin-bottom: 0; }
+.printed-toc { margin: 0.5em 0 1em 0; padding: 0; }
+.printed-toc p { display: block; margin: 0 0 0.42em 0; padding: 0;
+                 text-align: left; text-indent: 0; }
+.printed-toc .toc-level-1 { padding-left: 1.1em; }
+.printed-toc .toc-level-2 { padding-left: 2.2em; }
+.printed-toc .toc-level-3, .printed-toc .toc-level-4 { padding-left: 3.2em; }
+.printed-toc .toc-page { float: right; padding-left: 0.5em; white-space: nowrap; }
+.printed-toc .toc-title { padding-right: 0.25em; }
 p.post { font-family: monospace; font-size: 0.85em; text-align: left;
          margin: 0 0 0.35em 0; padding-left: 0.8em;
          border-left: 2px solid rgba(128, 128, 128, 0.5); }
@@ -83,21 +91,20 @@ p.bullet { text-align: left; padding-left: 1.25em; text-indent: -1.1em;
            margin: 0 0 0.55em 0; }
 p.numbered { text-align: left; padding-left: 1.5em; text-indent: -1.5em;
               margin: 0 0 0.65em 0; }
-.table-wrap { display: block; width: 100%; max-width: 100%; overflow-x: auto;
+.table-wrap { display: block; width: 100%; max-width: 100%;
               margin: 0.8em 0 1.2em 0; page-break-inside: avoid; }
 table.pdf-table { border-collapse: collapse; width: 100%; max-width: 100%;
-                   table-layout: fixed; font-size: 0.78em; line-height: 1.25;
+                   table-layout: fixed; font-size: 0.76em; line-height: 1.25;
                    page-break-inside: auto; }
-table.pdf-table th, table.pdf-table td { border: 1px solid #888; padding: 0.32em 0.34em;
+table.pdf-table th, table.pdf-table td { border: 1px solid #888; padding: 0.28em 0.30em;
                                           text-align: left; vertical-align: middle;
-                                          white-space: normal; word-break: normal;
-                                          overflow-wrap: anywhere; hyphens: auto; }
+                                          white-space: normal; word-break: break-word;
+                                          overflow-wrap: break-word; -webkit-hyphens: auto; }
 table.pdf-table th { background: #e7edf5; font-weight: bold; }
 table.pdf-table tr.table-title th { background: #cbd8eb; font-size: 1.0em; text-align: center; }
-/* Very wide tables remain scrollable; ordinary 2-3 column tables fit phone screens. */
-table.pdf-table.wide { width: max-content; min-width: 100%; max-width: none;
-                       table-layout: auto; }
-table.pdf-table.wide th, table.pdf-table.wide td { min-width: 5.2em; }
+/* Dense tables wrap within the available reading width on narrow screens. */
+table.pdf-table.wide { width: 100%; max-width: 100%; table-layout: fixed; }
+table.pdf-table.wide th, table.pdf-table.wide td { min-width: 0; }
 table.pdf-table.compact th, table.pdf-table.compact td { text-align: center; }
 figure.page-art { margin: 1em 0; text-align: center; page-break-inside: avoid; }
 figure.page-art img { display: block; width: 100%; max-width: 100%; height: auto; }
@@ -237,6 +244,15 @@ def line_size(ln):
         if s:
             sizes[round(sp["size"], 1)] += len(s)
     return sizes.most_common(1)[0][0] if sizes else 0
+
+
+def _line_starts_bold(ln):
+    """Whether the first visible text run is bold (useful for callout labels)."""
+    for sp in ln.get("spans", []):
+        if (sp.get("text") or "").strip():
+            font = (sp.get("font") or "").lower()
+            return bool(sp.get("flags", 0) & 16) or "bold" in font
+    return False
 
 
 def line_is_bold(ln):
@@ -865,60 +881,99 @@ def render_region_image(page, region, store, *, compress, quality, max_w):
 
 
 TOC_PAGE_NUMBER_RE = re.compile(r"^\s*\d{1,4}[A-Za-z]?\s*$")
+TOC_HEADING_RE = re.compile(r"^\s*(?:table\s+of\s+)?contents\s*$", re.I)
+TOC_ENTRY_RE = re.compile(
+    r"^(.*?)\s*(?:\.{2,}|…{2,}|·{2,}|•{2,}|_{2,}|\s{3,})\s*(\d{1,4}[A-Za-z]?)\s*$"
+)
 
 
-def looks_like_contents_page(blocks, page_width, page_height):
-    """Recognise contents pages from a repeated right-aligned page-number column.
-
-    Do not use ellipses or dotted leaders alone as a signal: fiction commonly
-    uses typographic ellipses (for example, ``……?``) in ordinary dialogue.
-    A contents page must have several page numbers aligned at the right edge,
-    paired with entry titles on the same baseline. This also supports PDFs that
-    extract each page number as a separate text block.
-    """
-    aligned_number_rows = set()
-    number_only_rows = []
-    title_rows = []
-    y_tolerance = max(3.0, page_height * 0.004)
-
+def _toc_line_records(blocks, page_height):
+    records = []
     for block in blocks:
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
             text = line_text(line)
-            y0, y1 = line["bbox"][1], line["bbox"][3]
-            if not text or y1 < page_height * 0.06 or y0 > page_height * 0.94:
+            if not text:
                 continue
-            y = (line["bbox"][1] + line["bbox"][3]) / 2
-            spans = [sp for sp in line.get("spans", [])
-                     if (sp.get("text") or "").strip()]
-            right_numbers = [sp for sp in spans
-                             if TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))
-                             and sp.get("bbox", (0, 0, 0, 0))[2] >= page_width * 0.72]
-            title_spans = [sp for sp in spans
-                           if not TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))]
-            if right_numbers and title_spans:
-                aligned_number_rows.add(round(y / y_tolerance))
-            elif TOC_PAGE_NUMBER_RE.fullmatch(text):
-                x1 = line["bbox"][2]
-                if x1 >= page_width * 0.72:
-                    number_only_rows.append((y, line["bbox"][0]))
-            elif len(text) > 2:
-                title_rows.append((y, line["bbox"][0]))
+            x0, y0, x1, y1 = map(float, line.get("bbox", (0, 0, 0, 0)))
+            # Ignore running headers and printed page furniture.
+            if y0 < page_height * 0.035 or y1 > page_height * 0.97:
+                continue
+            records.append({"text": re.sub(r"\s+", " ", text).strip(),
+                            "x0": x0, "y0": y0, "x1": x1, "y1": y1})
+    return sorted(records, key=lambda r: (round(r["y0"], 1), r["x0"]))
 
-    # A repeated right-aligned number/title pattern is a strong contents-page
-    # signal. Ellipses by themselves are deliberately ignored.
-    if len(aligned_number_rows) >= 3:
-        return True
 
-    # Handle numbers and titles stored as separate text blocks on one baseline.
-    matched_rows = set()
-    for number_y, _number_x in number_only_rows:
-        if any(abs(number_y - title_y) <= y_tolerance
-               and title_x < page_width * 0.72
-               for title_y, title_x in title_rows):
-            matched_rows.add(round(number_y / y_tolerance))
-    return len(matched_rows) >= 3
+def parse_contents_entries(blocks, page_width, page_height, base_indent=None):
+    """Parse a printed contents page into reflowable title/page entries.
+
+    This works from the visual text geometry and dotted-leader pattern rather
+    than relying on PDF bookmark metadata or one book's exact wording.
+    Wrapped titles are joined to the following line that contains the page
+    number. Indentation becomes a shallow hierarchy in the EPUB.
+    """
+    records = _toc_line_records(blocks, page_height)
+    if not records:
+        return []
+
+    heading = any(TOC_HEADING_RE.fullmatch(r["text"]) and
+                  r["y0"] < page_height * 0.18 for r in records)
+    matches = [r for r in records if TOC_ENTRY_RE.match(r["text"])]
+    # The first contents page has an explicit heading; continuation pages are
+    # recognized by many dotted-leader/page-number rows on the same page.
+    if not (heading and len(matches) >= 3) and len(matches) < 8:
+        return []
+
+    # The left edge represents nesting (typically 0, 1, or 2 indents).
+    xs = sorted(r["x0"] for r in records if TOC_ENTRY_RE.match(r["text"]))
+    min_x = min(xs) if xs else min(r["x0"] for r in records)
+    # Use the document's recurring body margin when available. Continuation
+    # pages often contain only indented TOC entries, so their own minimum x
+    # would incorrectly reset the hierarchy to level zero on every page.
+    base_x = float(base_indent) if base_indent is not None and base_indent <= min_x + 3 else min_x
+    entries = []
+    pending = ""
+    pending_x = base_x
+    for record in records:
+        text = record["text"]
+        if TOC_HEADING_RE.fullmatch(text):
+            continue
+        match = TOC_ENTRY_RE.match(text)
+        if match:
+            title = match.group(1).strip(" .…·•_")
+            page_no = match.group(2)
+            if pending:
+                title = (pending + " " + title).strip()
+                x_for_level = pending_x
+                pending = ""
+            else:
+                x_for_level = record["x0"]
+            if not title:
+                continue
+            # Infer indent spacing from the distinct left positions, avoiding
+            # hard-coded page dimensions or a fixed number of TOC levels.
+            deltas = sorted(set(round(x - base_x, 1) for x in xs))
+            positive = [v for v in deltas if v > 3]
+            step = min(positive) if positive else 18.0
+            level = max(0, min(4, int(round((x_for_level - base_x) / step))))
+            entries.append((level, title, page_no))
+        else:
+            # A short, unnumbered line on a contents page is usually the
+            # continuation of a long entry title, not a standalone paragraph.
+            if len(text) > 1:
+                if pending:
+                    pending += " " + text
+                else:
+                    pending, pending_x = text, record["x0"]
+    return entries
+
+
+def looks_like_contents_page(blocks, page_width, page_height):
+    """Detect contents pages including rows whose leaders and page number
+    are extracted together as one span or one complete text line.
+    """
+    return bool(parse_contents_entries(blocks, page_width, page_height))
 
 
 def should_rasterize_page(page, blocks, tables, drawings):
@@ -994,6 +1049,19 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
         except Exception:
             drawings = []
         tables = detect_tables(page, drawings) if preserve_layout else []
+        # Printed contents pages are rebuilt as reflowable title/page rows.
+        # This preserves page-number alignment without relying on a raster
+        # screenshot, and works when dotted leaders live in the same text span.
+        contents_entries = parse_contents_entries(
+            blocks, page.rect.width, page.rect.height, base_indent=margin
+        )
+        if contents_entries:
+            if items and items[-1][0] == "contents":
+                items[-1][1].extend(contents_entries)
+            else:
+                items.append(("contents", list(contents_entries)))
+            box_state, body_full, head_block = None, False, None
+            continue
         graphic_region = None
         rendered_graphic_region = None
         curved_art_region = None
@@ -1190,11 +1258,48 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                              or (box_state["key"][0] == pno - 1
                                  and box_state["bottom"] >= h * 0.85
                                  and r.y0 <= h * 0.12)))
+                current_bbox = tuple(float(v) for v in ln["bbox"])
                 if same:
                     paras = items[-1][1]
-                    hang = x0 > r.x0 + BOX_PAD + 8
-                    cont = bool(paras) and (hang or
-                          (box_state["full"] and not LABEL.match(t)))
+                    prev_bbox = box_state.get("last_line_bbox")
+                    if prev_bbox:
+                        prev_height = max(1.0, prev_bbox[3] - prev_bbox[1])
+                        cur_height = max(1.0, current_bbox[3] - current_bbox[1])
+                        vertical_gap = current_bbox[1] - prev_bbox[3]
+                        prev_center = (prev_bbox[1] + prev_bbox[3]) / 2
+                        cur_center = (current_bbox[1] + current_bbox[3]) / 2
+                        same_baseline = abs(cur_center - prev_center) <= max(2.5, 0.18 * max(prev_height, cur_height))
+                        indent_change = abs(current_bbox[0] - prev_bbox[0]) > max(10.0, body * 0.8)
+                        prev_text = box_state.get("last_line_text", "")
+                        current_starts_bold = _line_starts_bold(ln)
+                        # A bold label aligned on the same baseline as its
+                        # value belongs on that row (e.g. "Volume: 10 sets").
+                        label_value_pair = (
+                            same_baseline and prev_text.rstrip().endswith(":")
+                            and current_bbox[0] > prev_bbox[0] + max(12.0, body * 0.8)
+                        )
+                        # A value column may wrap onto the next baseline with
+                        # a larger left offset (for example, the final words
+                        # of a label/value row). Keep that continuation with
+                        # the previous row when it follows immediately.
+                        label_column_wrap = (
+                            not same_baseline and ":" in prev_text
+                            and current_bbox[0] > prev_bbox[0] + max(12.0, body * 0.8)
+                            and -1.0 <= vertical_gap <= max(6.0, 0.68 * max(prev_height, cur_height))
+                            and not current_starts_bold
+                        )
+                        # Bold lead-ins on a later baseline generally begin a
+                        # new item/paragraph inside a callout rather than
+                        # continuing the previous wrapped line.
+                        new_bold_item = current_starts_bold and not same_baseline
+                        close_wrapped_line = (
+                            not indent_change and
+                            -1.0 <= vertical_gap <= max(6.0, 0.68 * max(prev_height, cur_height))
+                        )
+                        cont = bool(paras) and (label_value_pair or label_column_wrap or
+                                                 (close_wrapped_line and not new_bold_item))
+                    else:
+                        cont = False
                 else:
                     paras = []
                     items.append(("box", paras))
@@ -1203,7 +1308,9 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                     paras[-1] = join_lines(paras[-1], html)
                 else:
                     paras.append(html)
-                box_state = {"key": key, "full": x1 >= r.x1 - 30, "bottom": r.y1}
+                box_state = {"key": key, "bottom": r.y1,
+                             "last_line_bbox": current_bbox,
+                             "last_line_text": plain(html)}
                 body_full = False
                 continue
             box_state = None
@@ -1374,6 +1481,8 @@ def item_len(item):
         return sum(len(plain(v)) for v in val)
     if kind == "table":
         return len(re.sub(r"<[^>]+>", " ", val))
+    if kind == "contents":
+        return sum(len(title) + len(str(page_no)) for _level, title, page_no in val)
     return len(plain(val))
 
 
@@ -1392,6 +1501,15 @@ def items_to_html(items, img_name):
                 out.append(f'<figure class="page-art"><img src="{name}" alt="{escape(alt[:800])}"/></figure>')
         elif kind == "sep":
             out.append('<p class="sep">* * *</p>')
+        elif kind == "contents":
+            rows = []
+            for level, title, page_no in val:
+                rows.append(
+                    f'<p class="toc-level-{int(level)}"><span class="toc-page">{escape(str(page_no))}</span>'
+                    f'<span class="toc-title">{escape(str(title))}</span></p>'
+                )
+            if rows:
+                out.append('<div class="printed-toc">' + "\n".join(rows) + '</div>')
         elif kind == "box":
             rows = "".join(f"<p>{fmt(v)}</p>" for v in val if plain(v).strip())
             if rows:
@@ -1420,6 +1538,8 @@ def plan_chapters(doc, use_toc, pages_per_chapter):
             starts = []
             for t in toc:
                 title, s = clean_xml(t[1]).strip() or "Untitled", t[2] - 1
+                if re.fullmatch(r"(?:toc|contents|table of contents)", title, re.I):
+                    title = "Contents"
                 if starts and starts[-1][1] == s:
                     starts[-1] = (starts[-1][0] + " / " + title, s)
                 else:

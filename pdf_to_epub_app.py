@@ -14,6 +14,7 @@ tables as HTML tables, and rasterizes complex or damaged table pages when
 cell extraction would lose data or reading order.
 """
 
+import contextvars
 import hashlib
 import io
 import logging
@@ -97,6 +98,13 @@ table.pdf-table.wide { width: max-content; min-width: 100%; max-width: none; }
 table.pdf-table.wide th, table.pdf-table.wide td { min-width: 4.2em; }
 figure.page-art { margin: 1em 0; text-align: center; page-break-inside: avoid; }
 figure.page-art img { width: 100%; max-width: 100%; height: auto; }
+p.item { text-align: left; padding-left: 1.6em; text-indent: -1.6em;
+         margin: 0 0 0.55em 0; }
+p.toc { text-align: left; margin: 0 0 0.35em 0; padding-left: 1.2em;
+        text-indent: -1.2em; }
+p.toc1 { padding-left: 2.4em; }
+p.toc2 { padding-left: 3.6em; }
+p.toc3 { padding-left: 4.8em; }
 """
 
 
@@ -131,28 +139,41 @@ def fmt(s):
     return escape(s).replace(IT_ON, "<i>").replace(IT_OFF, "</i>")
 
 
-def _is_wingdings_bullet_span(sp):
-    """Recognise bullet glyphs that PyMuPDF maps to braces.
+BULLET_CHARS = set("•▪◦●■□◆◇▶►‣⁃∙·")
+SYMBOL_FONTS = ("wingdings", "dingbats", "webdings")
+NOT_MARKERS = set("\"'“”‘’()[]<>.,;:!?-–—/\\&@#%*_=+~^|`†‡§¶")
+LIST_MARKER = re.compile(r"^(?:\d{1,3}|[A-Za-z]|[ivxIVX]{2,5})[.)]$")
+BULLET_START = re.compile("^[" + re.escape("".join(BULLET_CHARS)) + r"]\s*")
+# Marker glyphs learned from the current PDF (see detect_marker_glyphs).
+_EXTRA_MARKERS = contextvars.ContextVar("extra_markers", default=frozenset())
 
-    This PDF uses both Wingdings3 and a Gotham body-font brace glyph for the
-    same bullet marker.  Restrict the brace rule to those known marker fonts
-    so ordinary braces in prose are left alone.
-    """
-    font = (sp.get("font") or "").lower()
-    text = (sp.get("text") or "").strip()
-    marker = text in ("}", "}}", "•")
-    return marker and ("wingdings" in font or "gothamhtf-book" in font)
+
+def marker_span(ln):
+    """The first span of a line when it is a bullet/marker glyph, else None."""
+    for sp in ln.get("spans", []):
+        text = (sp.get("text") or "").strip()
+        if not text:
+            continue
+        if len(text) > 2:
+            return None
+        font = (sp.get("font") or "").lower()
+        symbolic = (len(text) == 1 and (any(s in font for s in SYMBOL_FONTS)
+                                        or ("symbol" in font and not text.isalpha())))
+        learned = set(text) <= _EXTRA_MARKERS.get()
+        if symbolic or text in BULLET_CHARS or learned:
+            return sp
+        return None
+    return None
 
 
 def line_is_bullet(ln):
-    return any(_is_wingdings_bullet_span(sp) for sp in ln.get("spans", []))
+    return marker_span(ln) is not None
 
 
 def line_text(ln):
-    # Wingdings3 maps its bullet glyph to a literal brace in text extraction.
-    # Omit that glyph; pages_to_items emits a real semantic bullet instead.
-    parts = [sp["text"] for sp in ln.get("spans", [])
-             if not _is_wingdings_bullet_span(sp)]
+    # Marker glyphs are omitted; pages_to_items emits real semantic lists.
+    skip = marker_span(ln)
+    parts = [sp["text"] for sp in ln.get("spans", []) if sp is not skip]
     return clean_xml("".join(parts)).strip()
 
 
@@ -164,8 +185,9 @@ def is_italic(sp):
 def line_html(ln):
     """Line text with italic runs wrapped in private markers."""
     parts = []
+    skip = marker_span(ln)
     for sp in ln["spans"]:
-        if _is_wingdings_bullet_span(sp):
+        if sp is skip:
             continue
         t = clean_xml(sp["text"])
         if not t:
@@ -218,7 +240,7 @@ def text_blocks(page, **kw):
             if b.get("type") == 0]
 
 
-def shaded_rects(page, drawings=None):
+def shaded_rects(page, drawings=None, min_height=12):
     """Filled, non-white rectangles that look like text/system boxes."""
     out, seen = [], set()
     try:
@@ -233,7 +255,7 @@ def shaded_rects(page, drawings=None):
         if ((len(fill) in (1, 3) and min(fill) >= 0.97)
                 or (len(fill) == 4 and max(fill) <= 0.03)):
             continue
-        if r.width < 150 or r.height < 12 or r.width > w * 0.95:
+        if r.width < 150 or r.height < min_height or r.width > w * 0.95:
             continue
         key = (round(r.x0), round(r.y0), round(r.x1), round(r.y1))
         if key not in seen:
@@ -444,12 +466,12 @@ def _repair_merged_day_row(page, table, row_index, raw_row):
         lines = [part.strip() for part in text.splitlines() if part.strip()]
         if len(lines) < 2:
             continue
-        title_match = next((re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I)
-                            for line in lines if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I)), None)
+        title_match = next((re.match(_TITLE_LINE, line, re.I)
+                            for line in lines if re.match(_TITLE_LINE, line, re.I)), None)
         if title_match and all(not str(v or "").strip() for j, v in enumerate(raw_row) if j != ci):
             candidate_index = ci
             title_line = next(line for line in lines
-                              if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line, re.I))
+                              if re.match(_TITLE_LINE, line, re.I))
             title = re.sub(r"\s+", " ", title_line).strip()
             break
     if candidate_index is None or cells[candidate_index] is None:
@@ -497,7 +519,7 @@ def _repair_merged_day_row(page, table, row_index, raw_row):
     title_row_index = None
     for li, (_, line_words) in enumerate(word_rows):
         line_text_value = " ".join(w[4] for w in sorted(line_words, key=lambda w: w[0]))
-        if re.match(r"^(?:week\s+\d+\s+)?day\s+\d+\b.*$", line_text_value.strip(), re.I):
+        if re.match(_TITLE_LINE, line_text_value.strip(), re.I):
             title_row_index = li
             title = re.sub(r"\s+", " ", line_text_value).strip()
             break
@@ -556,11 +578,16 @@ def _table_rows_uncached(table, page=None):
     for row in repaired:
         cleaned = [clean_xml(str(cell or "")).replace("\n", " ").strip()
                    for cell in (row or [])]
-        # PyMuPDF sometimes emits a phantom trailing row containing only an
-        # RPE value after a merged/overprinted row. It has no exercise or sets.
+        # A short numeric value left alone in the last column is a spill-over
+        # of the row above (when that row's last cell is empty), else a stray echo.
         nonempty = [(i, value) for i, value in enumerate(cleaned) if value]
-        if (len(nonempty) == 1 and nonempty[0][0] == len(cleaned) - 1
-                and re.fullmatch(r"\d+(?:\.\d+)?\s+to\s+\d+(?:\.\d+)?", nonempty[0][1], re.I)):
+        if (len(nonempty) == 1 and len(cleaned) >= 3 and rows
+                and nonempty[0][0] == len(cleaned) - 1
+                and NUMERIC_ORPHAN.fullmatch(nonempty[0][1])):
+            above = rows[-1]
+            if (len(above) == len(cleaned) and not above[-1]
+                    and sum(1 for c in above if c) >= 2):
+                above[-1] = nonempty[0][1]
             continue
         rows.append(cleaned)
 
@@ -571,15 +598,40 @@ def _table_rows_uncached(table, page=None):
     return rows
 
 
-DAY_TITLE_RE = re.compile(r"^(?:week\s+(\d+)\s+)?day\s+(\d+)\b", re.I)
+_TITLE_WORDS = r"(?:week|wk|day|session|workout|phase|block|cycle|round|stage)"
+DAY_TITLE_RE = re.compile(
+    r"^(?:" + _TITLE_WORDS + r"\s*(\d+)[\s,/&-]+)?" + _TITLE_WORDS + r"\s*(\d+)\b", re.I)
+_TITLE_LINE = DAY_TITLE_RE.pattern + r".*$"
+NUMERIC_ORPHAN = re.compile(r"^[\d.,/%x×+\s–\-]+(?:to\s+[\d.,/%]+)?$", re.I)
+
+
+def _cells(row):
+    return [str(c or "").strip() for c in row if str(c or "").strip()]
+
+
+def is_title_row(row):
+    """A row with exactly one filled cell: a table title or category band."""
+    cells = _cells(row)
+    return len(row) >= 2 and len(cells) == 1 and len(cells[0]) <= 80
+
+
+DATA_CELL = re.compile(r"^[~≈≤≥<>$€£+\-–]?\s*\d")
+
+
+def _looks_like_header(row):
+    """Header rows are labels; data rows start with numbers or measures."""
+    cells = _cells(row)
+    if len(cells) < 2:
+        return False
+    return sum(1 for c in cells if DATA_CELL.match(c)) < 0.5 * len(cells)
 
 
 def table_needs_page_raster(table, page=None):
     """Flag a table whose extracted cells are too damaged to trust.
 
-    Wide side-by-side program grids and tables with merged column labels are
-    more faithfully preserved as a page image than as a misleading HTML table.
-    Regular tables still become native, reflowable EPUB tables.
+    Very wide grids and tables whose borders were lost are more faithfully
+    preserved as a page image than as a misleading HTML table.  Regular
+    tables still become native, reflowable EPUB tables.
     """
     try:
         col_count = int(getattr(table, "col_count", 0) or 0)
@@ -589,44 +641,35 @@ def table_needs_page_raster(table, page=None):
     if not rows:
         return False
 
-    # PDF pages with two parallel 5-column workout grids are returned as one
-    # 11-column table.  Their cell borders and reading order are unreliable.
+    # Too many columns to read on a phone, and side-by-side grids usually have
+    # unreliable borders and reading order.
     if col_count >= 8:
         return True
 
-    # Detect column labels that have been swallowed into a single cell.
-    merged_header = re.compile(
-        r"\b(?:exercise|sets|reps|%\s*1rm|rpe)\b.*"
-        r"\b(?:exercise|sets|reps|%\s*1rm|rpe)\b", re.I
-    )
+    # Column labels swallowed into one cell: a cell made of three or more
+    # words that each also appear as a stand-alone cell elsewhere in the table.
+    singles = {c.lower() for row in rows for c in _cells(row)
+               if len(c.split()) == 1 and len(c) >= 3}
     for row in rows[:5]:
-        if any(merged_header.search(str(cell or "")) for cell in row):
-            return True
-
-    # Every repeated Day heading should be followed by an Exercise header. If
-    # the next extracted row is already a workout entry, a border was lost and
-    # the HTML writer would accidentally promote that entry to the header.
-    for i, row in enumerate(rows[:-1]):
-        title_cells = [str(c or "").strip() for c in row if str(c or "").strip()]
-        if len(title_cells) == 1 and DAY_TITLE_RE.match(title_cells[0]):
-            next_row = [str(c or "").strip().lower() for c in rows[i + 1]]
-            if not any("exercise" in cell for cell in next_row):
+        for cell in _cells(row):
+            words = cell.lower().split()
+            if len(words) >= 3 and sum(w in singles for w in words) >= 3:
                 return True
 
-    # A fragment containing only "Week / Exercise / Sets" is usually a
-    # broken slice of a larger program grid, not a meaningful two-column table.
-    if col_count <= 2 and rows:
-        first = [str(c or "").strip().lower() for c in rows[0]]
-        rest = " ".join(str(c or "").strip().lower() for row in rows[1:] for c in row)
-        if "week" in first and "exercise" in rest and "sets" in rest:
+    # A title band should be followed by a header-like row.  If it is followed
+    # by data, a border was lost and the writer would promote data to a header.
+    if col_count >= 3 and len(rows) >= 2 and is_title_row(rows[0]):
+        nxt = rows[1]
+        if not is_title_row(nxt) and not _looks_like_header(nxt):
             return True
 
     return False
 
 
 def is_day_title_row(row):
-    nonempty = [str(c or "").strip() for c in row if str(c or "").strip()]
-    return len(nonempty) == 1 and bool(DAY_TITLE_RE.match(nonempty[0]))
+    """Title row that names a Day/Week/Session (used only to order sections)."""
+    cells = _cells(row)
+    return len(cells) == 1 and bool(DAY_TITLE_RE.match(cells[0]))
 
 
 def day_title_key(rows):
@@ -644,10 +687,11 @@ def day_title_key(rows):
 
 
 def split_table_sections(rows):
-    """Split a tall program grid at repeated Day N / Week N Day N title rows."""
+    """Split a tall grid at repeated 'title row + header row' bands."""
     if not rows:
         return []
-    starts = [i for i, row in enumerate(rows) if is_day_title_row(row)]
+    starts = [i for i, row in enumerate(rows)
+              if is_title_row(row) and i + 1 < len(rows) and _looks_like_header(rows[i + 1])]
     if len(starts) <= 1:
         return [rows]
     if starts[0] > 0:
@@ -714,7 +758,7 @@ def html_table(rows):
     table_class = "pdf-table wide" if cols >= 4 else "pdf-table"
     out = [f'<div class="table-wrap"><table class="{table_class}">']
     start = 0
-    if is_day_title_row(rows[0]):
+    if is_title_row(rows[0]):
         title = next(str(c).strip() for c in rows[0] if str(c or "").strip())
         out.append(f'<thead><tr class="table-title"><th colspan="{cols}">{escape(title)}</th></tr>')
         start = 1
@@ -737,7 +781,7 @@ def html_table(rows):
     for row in rows[start:]:
         if not any(str(c or "").strip() for c in row):
             continue
-        if is_day_title_row(row):
+        if is_title_row(row):
             title = next(str(c).strip() for c in row if str(c or "").strip())
             out.append(f'<tr class="table-title"><th colspan="{cols}">{escape(title)}</th></tr>')
             continue
@@ -818,7 +862,7 @@ def graphic_region_bbox(page, drawings):
         if not r:
             continue
         # Ignore the recurring running header and footer decorations.
-        if r.y1 <= 55 or r.y0 >= page.rect.height - 45:
+        if r.y1 <= page.rect.height * 0.07 or r.y0 >= page.rect.height * 0.94:
             continue
         if r.x1 <= page.rect.x0 or r.x0 >= page.rect.x1:
             continue
@@ -906,7 +950,7 @@ def curved_text_art_bbox(page, blocks, drawings, *, angle_threshold=8.0,
         if raw_rect is None:
             continue
         rect = fitz.Rect(raw_rect)
-        if (rect.y1 <= 55 or rect.y0 >= page.rect.height - 45
+        if (rect.y1 <= page.rect.height * 0.07 or rect.y0 >= page.rect.height * 0.94
                 or rect.width < 15 or rect.height < 15):
             continue
         center = fitz.Point((rect.x0 + rect.x1) / 2,
@@ -957,58 +1001,312 @@ def render_region_image(page, region, store, *, compress, quality, max_w):
 TOC_PAGE_NUMBER_RE = re.compile(r"^\s*\d{1,4}[A-Za-z]?\s*$")
 
 
-def looks_like_contents_page(blocks, page_width, page_height):
-    """Recognise contents pages from a repeated right-aligned page-number column.
+def detect_marker_glyphs(doc, sample_pages=40):
+    """Learn which single glyphs this PDF uses as list markers.
 
-    Do not use ellipses or dotted leaders alone as a signal: fiction commonly
-    uses typographic ellipses (for example, ``……?``) in ordinary dialogue.
-    A contents page must have several page numbers aligned at the right edge,
-    paired with entry titles on the same baseline. This also supports PDFs that
-    extract each page number as a separate text block.
+    Some fonts expose a bullet as an ordinary-looking character (a brace, a
+    letter in a symbol font, ...).  A glyph that repeatedly stands alone as the
+    first span of a line, with real text after it, is a marker.
     """
-    aligned_number_rows = set()
-    number_only_rows = []
-    title_rows = []
-    y_tolerance = max(3.0, page_height * 0.004)
-
-    for block in blocks:
-        if block.get("type") != 0:
+    counts = Counter()
+    step = max(1, len(doc) // sample_pages)
+    for i in range(0, len(doc), step):
+        try:
+            blocks = text_blocks(doc[i])
+        except Exception:
             continue
-        for line in block.get("lines", []):
-            text = line_text(line)
-            y0, y1 = line["bbox"][1], line["bbox"][3]
-            if not text or y1 < page_height * 0.06 or y0 > page_height * 0.94:
+        for b in blocks:
+            for ln in b.get("lines", []):
+                spans = [sp for sp in ln.get("spans", []) if (sp.get("text") or "").strip()]
+                if len(spans) < 2:
+                    continue
+                first = spans[0]["text"].strip()
+                if (len(first) != 1 or first.isalnum() or first in NOT_MARKERS
+                        or first in BULLET_CHARS):
+                    continue
+                rest = "".join(sp["text"] for sp in spans[1:]).strip()
+                if len(rest) >= 3:
+                    counts[first] += 1
+    return frozenset(c for c, n in counts.items() if n >= 4)
+
+
+# --------------------------------------------------------------------------
+# Printed contents pages
+# --------------------------------------------------------------------------
+
+LEADER_NUM = re.compile(r"(?:[.·…]\s*){3,}\s*(\d{1,4}[A-Za-z]?|[ivxlcdm]{1,6})\s*$", re.I)
+
+
+def contents_rows(blocks, page_w, page_h):
+    """Group a page's text into visual rows and split off trailing page numbers."""
+    lines = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            if not line_text(ln):
                 continue
-            y = (line["bbox"][1] + line["bbox"][3]) / 2
-            spans = [sp for sp in line.get("spans", [])
-                     if (sp.get("text") or "").strip()]
-            right_numbers = [sp for sp in spans
-                             if TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))
-                             and sp.get("bbox", (0, 0, 0, 0))[2] >= page_width * 0.72]
-            title_spans = [sp for sp in spans
-                           if not TOC_PAGE_NUMBER_RE.fullmatch(sp.get("text", ""))]
-            if right_numbers and title_spans:
-                aligned_number_rows.add(round(y / y_tolerance))
-            elif TOC_PAGE_NUMBER_RE.fullmatch(text):
-                x1 = line["bbox"][2]
-                if x1 >= page_width * 0.72:
-                    number_only_rows.append((y, line["bbox"][0]))
-            elif len(text) > 2:
-                title_rows.append((y, line["bbox"][0]))
+            y0, y1 = ln["bbox"][1], ln["bbox"][3]
+            if y1 < page_h * 0.05 or y0 > page_h * 0.95:
+                continue
+            lines.append(ln)
+    lines.sort(key=lambda l: ((l["bbox"][1] + l["bbox"][3]) / 2, l["bbox"][0]))
+    groups = []
+    for ln in lines:
+        cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+        tol = max(2.0, line_size(ln) * 0.45)
+        if groups and abs(groups[-1]["cy"] - cy) <= tol:
+            groups[-1]["lines"].append(ln)
+        else:
+            groups.append({"cy": cy, "lines": [ln]})
 
-    # A repeated right-aligned number/title pattern is a strong contents-page
-    # signal. Ellipses by themselves are deliberately ignored.
-    if len(aligned_number_rows) >= 3:
+    rows = []
+    for g in groups:
+        g_lines = sorted(g["lines"], key=lambda l: l["bbox"][0])
+        spans = [sp for l in g_lines for sp in l.get("spans", [])
+                 if (sp.get("text") or "").strip()]
+        if not spans:
+            continue
+        text = clean_xml("".join(sp["text"] for sp in spans))
+        leader = has_num = False
+        num_x1 = None
+        m = LEADER_NUM.search(text)
+        if m:
+            title, leader, has_num = text[:m.start()], True, True
+        elif (len(spans) >= 2 and TOC_PAGE_NUMBER_RE.fullmatch(spans[-1]["text"])
+              and spans[-1]["bbox"][2] >= page_w * 0.72):
+            title = "".join(sp["text"] for sp in spans[:-1])
+            title = re.sub(r"[\s.·…_\-–]{3,}$", "", title)
+            has_num, num_x1 = True, spans[-1]["bbox"][2]
+        else:
+            title = text
+        title = re.sub(r"\s+", " ", title).strip(" .·…_")
+        rows.append({
+            "title": title, "leader": leader, "has_num": has_num,
+            "num_x1": num_x1, "x0": g_lines[0]["bbox"][0],
+            "size": max((line_size(l) for l in g_lines), default=0),
+        })
+    return rows
+
+
+def looks_like_contents_page(rows):
+    """True when most rows are 'title ....... page' entries.
+
+    Dot leaders (or a tidy right-aligned number column) are required; running
+    text, reference lists and ellipses in dialogue do not qualify.
+    """
+    n = len(rows)
+    if n < 5:
+        return False
+    dotted = sum(1 for r in rows if r["leader"])
+    if dotted >= 4 and dotted >= 0.4 * n:
         return True
+    aligned = [r["num_x1"] for r in rows if r["num_x1"] is not None]
+    if len(aligned) >= 6 and len(aligned) >= 0.6 * n:
+        common = Counter(round(x / 3) for x in aligned).most_common(1)[0][1]
+        short = sum(1 for r in rows if len(r["title"]) < 80)
+        return common >= 0.8 * len(aligned) and short >= 0.8 * n
+    return False
 
-    # Handle numbers and titles stored as separate text blocks on one baseline.
-    matched_rows = set()
-    for number_y, _number_x in number_only_rows:
-        if any(abs(number_y - title_y) <= y_tolerance
-               and title_x < page_width * 0.72
-               for title_y, title_x in title_rows):
-            matched_rows.add(round(number_y / y_tolerance))
-    return len(matched_rows) >= 3
+
+def contents_items(rows):
+    """Turn contents rows into ('toc', (level, text)) entries without page numbers."""
+    numbered = [r for r in rows if r["has_num"]]
+    if not numbered:
+        return []
+    sizes = sorted(r["size"] for r in numbered)
+    median = sizes[len(sizes) // 2]
+    out, entries, pending = [], [], []
+    for r in rows:
+        if not r["title"]:
+            continue
+        if not r["has_num"]:
+            nxt = next((q for q in rows[rows.index(r) + 1:] if q["has_num"]), None)
+            if (not entries and not pending and nxt is not None
+                    and (r["size"] >= median * 1.2 or r["size"] > nxt["size"] + 0.4
+                         or abs(r["x0"] - nxt["x0"]) > 12)):
+                out.append(("h2", r["title"]))
+            else:
+                pending.append(r)
+            continue
+        parts = pending + [r]
+        pending = []
+        entries.append((len(out), parts[0]["x0"], " ".join(p["title"] for p in parts)))
+        out.append(None)
+    for p in pending:
+        entries.append((len(out), p["x0"], p["title"]))
+        out.append(None)
+    # Indent levels: cluster x positions (gaps over 8pt start a new level).
+    centers = []
+    for x in sorted(x for _, x, _ in entries):
+        if not centers or x - centers[-1][-1] > 8:
+            centers.append([x])
+        else:
+            centers[-1].append(x)
+    starts = [c[0] for c in centers]
+    for idx, x, text in entries:
+        level = sum(1 for st in starts if st <= x + 0.01) - 1
+        out[idx] = ("toc", (max(0, min(3, level)), text))
+    return out
+
+
+def page_contents_items(blocks, page_w, page_h):
+    rows = contents_rows(blocks, page_w, page_h)
+    return contents_items(rows) if looks_like_contents_page(rows) else None
+
+
+# --------------------------------------------------------------------------
+# Reading order for multi-column pages
+# --------------------------------------------------------------------------
+
+def page_order(blocks, pw, ph):
+    """Return pos(x0, y0, x1, y1) -> sortable key; understands two-column pages."""
+    lines = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            x0, y0, x1, y1 = ln["bbox"]
+            if y1 < ph * 0.06 or y0 > ph * 0.94 or not line_text(ln):
+                continue
+            lines.append((x0, y0, x1, y1))
+
+    gutter = None
+    if len(lines) >= 14:
+        narrow = [l for l in lines if l[2] - l[0] < pw * 0.55]
+        if len(narrow) >= 0.7 * len(lines):
+            valid = []
+            for gx in range(int(pw * 0.32), int(pw * 0.68), 2):
+                if any(l[0] < gx - 3 and l[2] > gx + 3 for l in narrow):
+                    continue
+                left = [l for l in narrow if l[2] <= gx + 3]
+                right_col = [l for l in narrow if l[0] >= gx - 3]
+                if len(left) < 0.25 * len(lines) or len(right_col) < 0.25 * len(lines):
+                    continue
+                ly0, ly1 = min(l[1] for l in left), max(l[3] for l in left)
+                ry0, ry1 = min(l[1] for l in right_col), max(l[3] for l in right_col)
+                overlap = min(ly1, ry1) - max(ly0, ry0)
+                if overlap >= 0.4 * min(ly1 - ly0, ry1 - ry0):
+                    valid.append(gx)
+            if valid:
+                gutter = valid[len(valid) // 2]
+
+    if gutter is None:
+        return lambda x0, y0, x1, y1: (0, 0, y0, x0)
+
+    span_y = sorted(l[1] for l in lines if l[0] < gutter - 3 and l[2] > gutter + 3)
+
+    def pos(x0, y0, x1, y1):
+        above = sum(1 for y in span_y if y < y0 - 0.5)
+        if x0 < gutter - 3 and x1 > gutter + 3:
+            return (above, 2, y0, x0)
+        return (above, 0 if (x0 + x1) / 2 < gutter else 1, y0, x0)
+
+    return pos
+
+
+# --------------------------------------------------------------------------
+# Figures made of vector shapes / thin images plus short text labels
+# --------------------------------------------------------------------------
+
+def labeled_figure_regions(page, blocks, drawings, body, boxes, taken):
+    """Find diagrams whose labels are real text sitting on/around graphics.
+
+    Reflowing such labels produces loose words in the wrong order, so each
+    figure is kept as one cropped image.  A region needs at least one
+    substantial graphic, three or more short labels and no sentences inside.
+    """
+    pw, ph = page.rect.width, page.rect.height
+    page_area = max(1.0, pw * ph)
+    gr = []
+    for d in drawings:
+        raw = d.get("rect")
+        if raw is None:
+            continue
+        r = fitz.Rect(raw)
+        w, hh = r.width, r.height
+        if r.y1 <= ph * 0.07 or r.y0 >= ph * 0.94:
+            continue
+        if w * hh > page_area * 0.5 or (w < 0.5 and hh < 0.5):
+            continue
+        if d.get("fill") is not None and hh < body * 1.8 and w > 40:
+            continue  # text highlight or thin colour bar
+        if any(r.x0 >= b.x0 + 4 and r.x1 <= b.x1 - 4 and r.y0 >= b.y0 + 4
+               and r.y1 <= b.y1 - 4 for b in boxes):
+            continue  # decoration strictly inside a shaded text box
+        gr.append((r.x0, r.y0, r.x1, r.y1))
+    for blk in blocks:
+        if blk.get("type") == 1:
+            r = fitz.Rect(blk.get("bbox", (0, 0, 0, 0)))
+            if r.width < 8 or r.height < 3 or r.width * r.height > page_area * 0.5:
+                continue
+            gr.append((r.x0, r.y0, r.x1, r.y1))
+    if not gr or len(gr) > 500:
+        return []
+
+    def touch(a, b):
+        return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+    clusters = []
+    for r in gr:
+        grown = (r[0] - 10, r[1] - 10, r[2] + 10, r[3] + 10)
+        big = (r[2] - r[0]) >= 40 or (r[3] - r[1]) >= 25
+        hit = [c for c in clusters if touch(c["grown"], grown)]
+        merged = {"rect": r, "grown": grown, "big": big, "n": 1}
+        for c in hit:
+            clusters.remove(c)
+            merged["n"] += c["n"]
+            merged["rect"] = (min(merged["rect"][0], c["rect"][0]), min(merged["rect"][1], c["rect"][1]),
+                              max(merged["rect"][2], c["rect"][2]), max(merged["rect"][3], c["rect"][3]))
+            merged["grown"] = (min(merged["grown"][0], c["grown"][0]), min(merged["grown"][1], c["grown"][1]),
+                               max(merged["grown"][2], c["grown"][2]), max(merged["grown"][3], c["grown"][3]))
+            merged["big"] = merged["big"] or c["big"]
+        clusters.append(merged)
+
+    text_lines = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            t = line_text(ln)
+            x0, y0, x1, y1 = ln["bbox"]
+            if t and y1 >= ph * 0.05 and y0 <= ph * 0.95:
+                text_lines.append((x0, y0, x1, y1, t))
+
+    out = []
+    for c in clusters:
+        # One lone rectangle is a text box or a rule, not a figure.
+        if not c["big"] or c["n"] < 2:
+            continue
+        region = list(c["rect"])
+        for _ in range(3):
+            probe = (region[0] - 16, region[1] - 18, region[2] + 16, region[3] + 18)
+            changed = False
+            for x0, y0, x1, y1, t in text_lines:
+                if len(t) > 40:
+                    continue
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                if probe[0] <= cx <= probe[2] and probe[1] <= cy <= probe[3]:
+                    grown = [min(region[0], x0), min(region[1], y0),
+                             max(region[2], x1), max(region[3], y1)]
+                    if grown != region:
+                        region, changed = grown, True
+            if not changed:
+                break
+        inside = [t for x0, y0, x1, y1, t in text_lines
+                  if region[0] - 1 <= (x0 + x1) / 2 <= region[2] + 1
+                  and region[1] - 1 <= (y0 + y1) / 2 <= region[3] + 1]
+        if len(inside) < 3 or any(len(t) > 55 for t in inside):
+            continue
+        rect = fitz.Rect(max(page.rect.x0, region[0] - 4), max(page.rect.y0, region[1] - 4),
+                         min(page.rect.x1, region[2] + 4), min(page.rect.y1, region[3] + 4))
+        if (rect.width < pw * 0.2 or rect.height < 28
+                or rect.width * rect.height > page_area * 0.6):
+            continue
+        if any(rect.intersects(fitz.Rect(t)) for t in taken) or any(rect.intersects(o) for o in out):
+            continue
+        out.append(rect)
+    return out
 
 
 def should_rasterize_page(page, blocks, tables, drawings):
@@ -1037,10 +1335,6 @@ def should_rasterize_page(page, blocks, tables, drawings):
         # page as a high-resolution image rather than omit or mislabel cells.
         return any(table_needs_page_raster(table, page) for table in tables)
 
-    # Preserve printed contents pages as page images. Reflowing their dotted
-    # leaders and page-number columns as normal paragraphs breaks the layout.
-    if looks_like_contents_page(blocks, page.rect.width, page.rect.height):
-        return True
     if max_img_ratio >= 0.62 and text_chars < 2500:
         return True
 
@@ -1060,16 +1354,17 @@ def should_rasterize_page(page, blocks, tables, drawings):
 def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                    use_images, strip_nums, junk, extra, compress, quality,
                    max_w, sort_blocks, preserve_layout=True, progress=None,
-                   progress_base=0, progress_total=None):
+                   progress_base=0, progress_total=None, toc_mode="list"):
     """Return ordered (kind, content) items for pages [start, end).
 
-    Added in this revision:
+    Everything is detected from the PDF itself (fonts, geometry, repeated
+    elements) rather than from one book's conventions:
       * ruled tables become native HTML tables;
-      * artwork-heavy pages become a single page image;
-      * mask/clip-path fragments are filtered out;
-      * tiny wide blue/banner graphics are no longer mistaken for scene breaks;
-      * curved-text diagrams are preserved as compact artwork crops instead of
-        being split into isolated letters or false shaded callout boxes.
+      * printed contents pages become clean entry lists (or are dropped);
+      * artwork-heavy pages, and figures whose labels are text, are kept as
+        images instead of being reflowed into loose words;
+      * list markers (bullets, 1. 2. 3.) are re-attached to their text;
+      * two-column pages are read column by column.
     """
     items = []
     indent_min = body * 0.7
@@ -1080,7 +1375,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
 
     for pno in range(start, end):
         page = doc[pno]
-        h = page.rect.height
+        h, pw = page.rect.height, page.rect.width
         try:
             blocks = page.get_text("dict", sort=False)["blocks"]
         except Exception:
@@ -1090,9 +1385,21 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
         except Exception:
             drawings = []
         _ROWS_CACHE.clear()
+
+        # ---- printed contents page -> clean list (page numbers are meaningless in an EPUB)
+        toc_items = page_contents_items(blocks, pw, h)
+        if toc_items is not None:
+            if toc_mode != "skip":
+                items.extend(toc_items)
+            box_state, body_full, head_block, in_references = None, False, None, False
+            if progress:
+                total = progress_total or max(1, end - start)
+                done = (progress_base + pno - start + 1) / max(1, total)
+                progress.progress(min(0.88, 0.88 * done),
+                                  text=f"Reading PDF page {pno + 1}/{len(doc)}")
+            continue
+
         tables = detect_tables(page, drawings) if preserve_layout else []
-        graphic_region = None
-        curved_art_region = None
 
         if preserve_layout and use_images and should_rasterize_page(page, blocks, tables, drawings):
             key = render_page_image(page, store, compress=compress,
@@ -1101,43 +1408,56 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 alt = page_text_summary(blocks)
                 items.append(("pageimg", (key, alt or f"Original PDF page {pno + 1}")))
             box_state, body_full, head_block = None, False, None
+            if progress:
+                total = progress_total or max(1, end - start)
+                done = (progress_base + pno - start + 1) / max(1, total)
+                progress.progress(min(0.88, 0.88 * done),
+                                  text=f"Reading PDF page {pno + 1}/{len(doc)}")
             continue
 
+        # ---- figure regions kept as images: (rect, alt text or None)
+        regions = []
         if preserve_layout and use_images and not tables:
-            # Prefer a precise crop for diagrams whose curved labels are
-            # extracted as individual rotated glyphs; otherwise use the
-            # existing general vector-art region detector.
-            curved_art_region = curved_text_art_bbox(page, blocks, drawings)
-            graphic_region = curved_art_region
-            if graphic_region is None:
-                graphic_region = graphic_region_bbox(page, drawings)
+            curved = curved_text_art_bbox(page, blocks, drawings)
+            if curved is not None:
+                regions.append((curved, f"Diagram with curved labels from PDF page {pno + 1}"))
+            else:
+                vector_art = graphic_region_bbox(page, drawings)
+                if vector_art is not None:
+                    regions.append((vector_art, None))
 
-        rects = shaded_rects(page, drawings)
-        events = []
-        event_no = 0
+        # Filled rectangles about a line tall are text highlights, not boxes.
+        rects = shaded_rects(page, drawings, min_height=max(12.0, body * 2.1))
+
+        if preserve_layout and use_images and not tables:
+            taken = [g for g, _ in regions]
+            for found in labeled_figure_regions(page, blocks, drawings, body, rects, taken):
+                regions.append((found, None))
+        region_rects = [fitz.Rect(g) for g, _ in regions]
+
+        def in_region(cx, cy):
+            return any(rg.contains(fitz.Point(cx, cy)) for rg in region_rects)
+
+        pos = page_order(blocks, pw, h)
+        events = []  # (sort key, block sequence, type, payload)
         table_rects = []
 
-        if graphic_region is not None:
-            key = render_region_image(page, graphic_region, store,
-                                      compress=compress, quality=quality, max_w=max_w)
+        for g, alt in regions:
+            key = render_region_image(page, g, store, compress=compress,
+                                      quality=quality, max_w=max_w)
             if key:
-                if curved_art_region is not None:
-                    alt = f"Diagram with curved labels from PDF page {pno + 1}"
-                else:
-                    alt = page_text_summary(blocks, limit=600, clip=graphic_region)
-                # In PDF block-order mode, place the crop near the first block
-                # at its vertical position instead of forcing it to the top.
+                if alt is None:
+                    alt = page_text_summary(blocks, limit=600, clip=g)
                 region_block = next(
                     (bi for bi, block in enumerate(blocks)
-                     if block.get("bbox", (0, 0, 0, 0))[3] >= graphic_region.y0),
+                     if block.get("bbox", (0, 0, 0, 0))[3] >= g.y0),
                     len(blocks),
                 )
-                sequence = region_block * 10000 - 1
-                events.append((graphic_region.y0, graphic_region.x0, sequence,
-                               "regionimg", (key, alt or f"Diagram from PDF page {pno + 1}")))
+                events.append((pos(g.x0, g.y0, g.x1, g.y1) + (g.y0, g.x0),
+                               region_block * 10000 - 1, "regionimg",
+                               (key, alt or f"Diagram from PDF page {pno + 1}")))
 
-        # Tables are first-class layout objects. Remove their source text from
-        # line extraction, then sort extracted Day/Week sections chronologically.
+        # ---- tables
         table_entries = []
         for ti, table in enumerate(tables):
             try:
@@ -1154,16 +1474,12 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                             "section_index": gi,
                         })
             except Exception:
+                log.warning("Table conversion failed on page %s", pno + 1, exc_info=True)
                 continue
 
         if table_entries:
-            # Keep tables in their original vertical section. A sample-program
-            # page can finish one block at the top and begin another block
-            # below a large heading (for example, the transition into the
-            # Advanced Powerlifting Intensification Block). Sorting every Day
-            # title on the page together moves lower tables above that heading.
-            # Split at visible non-table headings first, then sort only within
-            # each section so left/right day grids can still be interleaved.
+            # Keep tables in their original vertical section: split at visible
+            # non-table headings, then order tables only within each section.
             section_breaks = []
             for block in blocks:
                 if block.get("type") != 0:
@@ -1177,7 +1493,7 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                     if any(tx0 <= cx <= tx1 and ty0 <= cy <= ty1
                            for tx0, ty0, tx1, ty1 in table_rects):
                         continue
-                    if graphic_region is not None and graphic_region.contains(fitz.Point(cx, cy)):
+                    if in_region(cx, cy):
                         continue
                     if line_size(ln) >= body * 1.10:
                         section_breaks.append((ln["bbox"][1], t))
@@ -1194,8 +1510,6 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 if all(entry["key"] is not None for entry in section_entries):
                     section_entries.sort(key=lambda entry: entry["key"])
                 else:
-                    # Without explicit Day labels, preserve conventional page
-                    # reading order: top-to-bottom, then left-to-right.
                     section_entries.sort(key=lambda entry: (entry["bbox"][1],
                                                              entry["bbox"][0],
                                                              entry["table_index"],
@@ -1204,34 +1518,28 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 base_block = next((bi for bi, b in enumerate(blocks)
                                    if b.get("bbox", (0, 0, 0, 0))[3] >= section_y), len(blocks))
                 for rank, entry in enumerate(section_entries):
-                    # Keep each section's tables contiguous immediately after
-                    # its own heading, not all at the top of the PDF page.
                     event_y = section_y + rank * 0.015
-                    sequence = base_block * 10000 - 1 + rank
-                    events.append((event_y, page.rect.x0, sequence, "table", entry["html"]))
+                    ex0, _, ex1, _ = entry["bbox"]
+                    events.append((pos(ex0, event_y, ex1, event_y + 1) + (event_y, ex0),
+                                   base_block * 10000 - 1 + rank, "table", entry["html"]))
 
+        # ---- images and text lines
         for bi, block in enumerate(blocks):
             if block.get("type") == 1:
                 bw, bh = block.get("width", 0), block.get("height", 0)
                 data = block.get("image", b"")
-                if not data or bw <= 0 or bh <= 0:
-                    continue
-                if not use_images:
+                if not data or bw <= 0 or bh <= 0 or not use_images:
                     continue
                 x0, y0, x1, y1 = block.get("bbox", (0, 0, 0, 0))
                 if any(x0 < tx1 and x1 > tx0 and y0 < ty1 and y1 > ty0
                        for tx0, ty0, tx1, ty1 in table_rects):
                     continue
-                if graphic_region is not None:
-                    cx_img, cy_img = (x0 + x1) / 2, (y0 + y1) / 2
-                    if graphic_region.contains(fitz.Point(cx_img, cy_img)):
-                        continue
-
-                # Only very short separators are scene-break ornaments. The
-                # old 40pt cutoff incorrectly classified the 35pt blue bars
-                # in the book's pyramid diagram as scene breaks.
+                if in_region((x0 + x1) / 2, (y0 + y1) / 2):
+                    continue
+                key6 = pos(x0, y0, x1, y1) + (y0, x0)
+                # Only very short, wide images are scene-break ornaments.
                 if bh <= 24 and bw >= 60 and bw / max(bh, 1) >= 3:
-                    events.append((y0, x0, bi * 10000, "sep", None))
+                    events.append((key6, bi * 10000, "sep", None))
                     continue
                 if bw < 60 or bh < 60:
                     continue
@@ -1243,32 +1551,67 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                                          store, compress=compress,
                                          quality=quality, max_w=max_w)
                 if key:
-                    events.append((y0, x0, bi * 10000, "img", key))
+                    events.append((key6, bi * 10000, "img", key))
                 continue
 
             if block.get("type") != 0:
                 continue
             for li, ln in enumerate(block.get("lines", [])):
-                x0, y0 = ln["bbox"][0], ln["bbox"][1]
-                # Ignore lines that are part of a detected table.
-                cx = (ln["bbox"][0] + ln["bbox"][2]) / 2
-                cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+                x0, y0, x1, y1 = ln["bbox"]
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                 if any(tx0 <= cx <= tx1 and ty0 <= cy <= ty1
                        for tx0, ty0, tx1, ty1 in table_rects):
                     continue
-                if graphic_region is not None and graphic_region.contains(fitz.Point(cx, cy)):
+                if in_region(cx, cy):
                     continue
-                events.append((y0, x0, bi * 10000 + li + 1, "line", (bi, li, ln)))
+                rid, r = rect_for(ln, rects)
+                if r is not None:
+                    # Lines of one shaded box stay together even when two
+                    # boxes sit side by side.
+                    key6 = pos(r.x0, r.y0, r.x1, r.y1) + (y0, x0)
+                else:
+                    key6 = pos(x0, y0, x1, y1) + (y0, x0)
+                events.append((key6, bi * 10000 + li + 1, "line", [bi, li, ln, rid, r, None]))
 
         if sort_blocks:
-            events.sort(key=lambda ev: (ev[0], ev[1], ev[2]))
+            events.sort(key=lambda ev: (ev[0], ev[1]))
         else:
-            # Preserve PDF block sequence when requested; tables are inserted
-            # at an approximate position based on their vertical coordinate.
-            events.sort(key=lambda ev: (ev[2], ev[0], ev[1]))
+            events.sort(key=lambda ev: (ev[1], ev[0]))
+
+        # ---- re-attach list markers that were extracted as their own lines
+        line_ev = [i for i, ev in enumerate(events) if ev[2] == "line"]
+        drop = set()
+        for pi, i in enumerate(line_ev):
+            ln = events[i][3][2]
+            t = line_text(ln)
+            glyph_only = marker_span(ln) is not None and not t
+            number_only = marker_span(ln) is None and bool(LIST_MARKER.fullmatch(t or ""))
+            if not (glyph_only or number_only):
+                continue
+            cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+            tol = max(3.0, line_size(ln) * 0.6)
+            target = None
+            for j in line_ev[max(0, pi - 2): pi + 3]:
+                if j == i or j in drop:
+                    continue
+                qln = events[j][3][2]
+                qt = line_text(qln)
+                if not qt or marker_span(qln) is not None or LIST_MARKER.fullmatch(qt):
+                    continue
+                qcy = (qln["bbox"][1] + qln["bbox"][3]) / 2
+                if abs(qcy - cy) <= tol and qln["bbox"][0] >= ln["bbox"][0] - 1:
+                    if target is None or qln["bbox"][0] < events[target][3][2]["bbox"][0]:
+                        target = j
+            if target is not None:
+                events[target][3][5] = ("bullet" if glyph_only else "item", line_html(ln))
+                drop.add(i)
+            elif glyph_only:
+                drop.add(i)  # stray marker glyph with no text beside it
+        if drop:
+            events = [ev for k, ev in enumerate(events) if k not in drop]
 
         seen_blocks = set()
-        for _, _, _, etype, payload in events:
+        for _key, _seq, etype, payload in events:
             if etype == "table":
                 items.append(("table", payload))
                 box_state, body_full, head_block = None, False, None
@@ -1289,13 +1632,9 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             if etype != "line":
                 continue
 
-            bi, li, ln = payload
+            bi, li, ln, rid, r, prefix = payload
             t = line_text(ln)
             if not t:
-                continue
-            # PyMuPDF may expose the same Wingdings bullet twice: once as a
-            # brace-only line in the body font and once with the actual text.
-            if t in ("}", "}}") and not line_is_bullet(ln):
                 continue
             if in_edge(ln, h) and norm(t) in junk:
                 continue
@@ -1308,9 +1647,8 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
 
             html = line_html(ln)
             x0, x1 = ln["bbox"][0], ln["bbox"][2]
-            rid, r = rect_for(ln, rects)
 
-            # ---- shaded box (system window) ----
+            # ---- shaded box (callout, system window, sidebar) ----
             if r is not None:
                 key = (pno, rid)
                 same = (box_state is not None and items
@@ -1337,17 +1675,31 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 continue
             box_state = None
 
-            # ---- semantic bullet lists (Wingdings3 marker in the source PDF) ----
-            if line_is_bullet(ln):
+            # ---- lists: bullets and numbered items ----
+            list_kind = prefix[0] if prefix else None
+            if list_kind is None and marker_span(ln) is not None:
+                list_kind = "bullet"
+            if list_kind is None and BULLET_START.match(t):
+                list_kind = "bullet"
+                html = re.sub("^(" + IT_ON + r"?)[" + re.escape("".join(BULLET_CHARS)) + r"]\s*",
+                              r"\1", html)
+            if list_kind == "bullet":
                 items.append(("bullet", html))
                 body_full = False
                 continue
-            if not first and items and items[-1][0] == "bullet":
-                items[-1] = ("bullet", join_lines(items[-1][1], html))
+            if list_kind == "item":
+                items.append(("item", prefix[1] + " " + html))
                 body_full = False
                 continue
+            prev = items[-1] if items else None
+            if prev is not None and prev[0] in ("bullet", "item"):
+                prev_text = plain(prev[1]).rstrip()
+                if (not first) or (t[:1].islower() and not prev_text.endswith(TERMINAL)):
+                    items[-1] = (prev[0], join_lines(prev[1], html))
+                    body_full = False
+                    continue
 
-            # ---- monospace (forum comments, chat) ----
+            # ---- monospace (forum comments, chat, code) ----
             font = line_font(ln)
             if any(m in font for m in MONO_HINT):
                 if items and items[-1][0] == "post" and x0 > margin + 6:
@@ -1367,15 +1719,22 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
                 kind = "h2"
             if kind:
                 heading_text = plain(html).strip()
-                if items and items[-1][0] == kind and head_block == (pno, bi):
+                ly0, ly1 = ln["bbox"][1], ln["bbox"][3]
+                # A heading that wraps onto a second line (even in another text
+                # block) is one heading: same kind, same size, directly below.
+                wraps = (head_block is not None and head_block[0] == pno
+                         and (head_block[1] == bi
+                              or (-1 <= ly0 - head_block[2] <= size * 0.9
+                                  and abs(size - head_block[3]) <= 0.6
+                                  and not items[-1][1].rstrip().endswith(TERMINAL))))
+                if items and items[-1][0] == kind and wraps:
                     items[-1] = (kind, items[-1][1] + " " + heading_text)
                 else:
                     items.append((kind, heading_text))
-                # Reference lists use a hanging indent: wrapped lines are
-                # indented, but they still belong to the preceding numbered
-                # citation. Keep this mode until the next heading.
+                # Reference lists use a hanging indent: wrapped lines belong to
+                # the preceding numbered citation until the next heading.
                 in_references = bool(REFERENCE_HEADING.match(heading_text))
-                head_block = (pno, bi)
+                head_block = (pno, bi, ly1, size)
                 body_full = False
                 continue
 
@@ -1384,21 +1743,24 @@ def pages_to_items(doc, start, end, body, margin, right, indent_style, store,
             prev = items[-1] if items else None
             join = False
             if prev is not None and prev[0] == "p":
-                pt = plain(prev[1])
+                prev_text = plain(prev[1]).rstrip()
+                ended = prev_text.endswith(TERMINAL)
                 if in_references:
-                    # A numbered citation starts a new paragraph; all other
-                    # lines in this section are wrapped continuation lines,
-                    # including lines that begin with a hanging indent.
                     join = not bool(REFERENCE_START.match(plain(html)))
+                elif t[:1].islower() and not ended:
+                    # A line starting in lower case after an unfinished
+                    # sentence always continues it (centred or indented text
+                    # included).
+                    join = True
                 elif indent_style:
                     if indented:
-                        join = False
+                        join = (not ended) and body_full
                     elif not first:
                         join = True
                     else:
-                        join = (not pt.endswith(TERMINAL)) or body_full
+                        join = (not ended) or body_full
                 else:
-                    join = (not first) or (t[:1].islower() and not pt.endswith(TERMINAL))
+                    join = not first
             if join:
                 items[-1] = ("p", join_lines(prev[1], html))
             else:
@@ -1419,7 +1781,7 @@ def item_len(item):
     kind, val = item
     if kind in ("img", "sep"):
         return 0
-    if kind in ("pageimg", "regionimg"):
+    if kind in ("pageimg", "regionimg", "toc"):
         return len(val[1])
     if kind == "box":
         return sum(len(plain(v)) for v in val)
@@ -1451,6 +1813,11 @@ def items_to_html(items, img_name):
             out.append(f'<p class="post">{fmt(val)}</p>')
         elif kind == "bullet":
             out.append(f'<p class="bullet">• {fmt(val)}</p>')
+        elif kind == "item":
+            out.append(f'<p class="item">{fmt(val)}</p>')
+        elif kind == "toc":
+            level, text = val
+            out.append(f'<p class="toc toc{level}">{escape(text)}</p>')
         elif kind == "table":
             out.append(val)
         elif kind in ("h1", "h2"):
@@ -1542,6 +1909,12 @@ def _convert(doc, title, author, language, use_toc, pages_per_chapter,
              skip_terms, compress, quality, max_w, sort_blocks,
              preserve_layout, progress):
     lang = (language or "en").strip() or "en"
+    # Learn this PDF's own list-marker glyphs before any text is read.
+    _EXTRA_MARKERS.set(frozenset())
+    try:
+        _EXTRA_MARKERS.set(detect_marker_glyphs(doc))
+    except Exception:
+        log.warning("Marker detection failed", exc_info=True)
     body, margin, right, indent_style = layout_info(doc)
     junk = find_repeated_lines(doc, strip_nums) if auto_junk else set()
     extra = parse_terms(extra_terms)

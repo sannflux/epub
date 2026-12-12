@@ -86,6 +86,18 @@ class ImageAsset:
 class ImageExtraction:
     assets: dict[str, ImageAsset] = field(default_factory=dict)
     elements_by_page: dict[int, list[DocumentElement]] = field(default_factory=dict)
+    # Regions rendered as one composite figure. Text/image fragments inside
+    # these rectangles are intentionally suppressed later because the crop
+    # already contains their visible appearance.
+    composite_regions_by_page: dict[int, list[tuple[float, float, float, float]]] = field(
+        default_factory=dict
+    )
+    # Pages with a full-page source image (photo divider, collage, etc.) are
+    # represented by one page render instead of dozens of disconnected pieces.
+    full_page_pages: set[int] = field(default_factory=set)
+    # True only when the first PDF page is a designed cover dominated by
+    # large image placements; ordinary text-only first pages remain extractable.
+    cover_page_suppressed: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -146,12 +158,13 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, str | int]:
 
 
 def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
-    """Extract meaningful raster images and render vector-only figures.
+    """Extract images while preserving compound and full-page artwork.
 
-    PyMuPDF exposes some PDF image masks as tiny image blocks. Treating every
-    block as a figure creates hundreds of meaningless EPUB images. This pass
-    filters tiny/decorative objects, composites suspicious masks against the
-    visible page, and separately captures sizeable clusters of vector drawing.
+    A PDF page may contain one meaningful picture represented by many image
+    masks, vector fragments, or separately positioned labels. Exporting those
+    pieces independently makes diagrams unreadable in a reflowable EPUB. This
+    pass therefore prefers a rendered page/crop for designed pages and keeps
+    individual raster assets only for ordinary standalone illustrations.
     """
 
     result = ImageExtraction()
@@ -206,6 +219,14 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
         page_number = page_index + 1
         page_width = float(page.rect.width)
         page_height = float(page.rect.height)
+
+        # A designed cover is already rendered as a complete EPUB cover by
+        # extract_pdf_content(). Do not also emit its component masks/text as
+        # body content. A normal text-only first page is not suppressed.
+        if page_number == 1 and _is_designed_cover_page(page):
+            result.cover_page_suppressed = True
+            continue
+
         try:
             page_data = page.get_text("dict", sort=False)
         except Exception:
@@ -214,12 +235,73 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
             )
             page_data = {"blocks": []}
 
+        # Photo chapter dividers and image collages often have a full-page
+        # image XObject that is not returned as a normal text-dict image block.
+        # Detect it through image placements and render the visible page as one
+        # faithful figure. This also captures vector overlays and overprinted
+        # heading text exactly as they appear in the PDF.
+        if _has_full_page_image_placement(page):
+            full_page_bbox = (0.0, 0.0, page_width, page_height)
+            rendered_page = _render_image_rectangle(
+                page,
+                full_page_bbox,
+                scale=min(2.0, max(1.5, 1800.0 / max(page_width, page_height))),
+                margin=0.0,
+            )
+            if rendered_page is not None:
+                store_asset(page_number, full_page_bbox, rendered_page)
+                result.full_page_pages.add(page_number)
+                result.composite_regions_by_page[page_number] = [full_page_bbox]
+                continue
+
+        # Curved/rotated labels in diagrams can be extracted as dozens of
+        # one-character text objects. Render their visual cluster now so the
+        # labels remain legible and can be removed from the linear text stream.
+        curved_glyph_region = _curved_glyph_figure_region(
+            page_data,
+            page_width=page_width,
+            page_height=page_height,
+        )
+        if curved_glyph_region is not None:
+            rendered_figure = _render_image_rectangle(
+                page, curved_glyph_region, scale=2.2, margin=0.0
+            )
+            if rendered_figure is not None:
+                store_asset(page_number, curved_glyph_region, rendered_figure)
+                result.composite_regions_by_page.setdefault(page_number, []).append(
+                    curved_glyph_region
+                )
+
+        # Some vector diagrams are exported as a stack of separate horizontal
+        # image strips (for example, the six-level training pyramid). Detect
+        # those strips by alignment/size progression and render the title,
+        # labels, numbers, and shapes together as a single crop.
+        stacked_figure_region = _stacked_band_figure_region(
+            page_data,
+            page_width=page_width,
+            page_height=page_height,
+        )
+        if stacked_figure_region is not None:
+            rendered_figure = _render_image_rectangle(
+                page, stacked_figure_region, scale=2.0, margin=0.0
+            )
+            if rendered_figure is not None:
+                store_asset(page_number, stacked_figure_region, rendered_figure)
+                result.composite_regions_by_page.setdefault(page_number, []).append(
+                    stacked_figure_region
+                )
+
         for block in page_data.get("blocks", []):
             if block.get("type") != 1:
                 continue
 
             bbox = _safe_bbox(block.get("bbox"), page_width, page_height)
             if _is_tiny_or_decorative_bbox(bbox):
+                continue
+            if any(
+                _bbox_overlap_ratio(bbox, region) >= 0.30
+                for region in result.composite_regions_by_page.get(page_number, [])
+            ):
                 continue
 
             normalized_image = _normalize_block_image(document, page, block, bbox)
@@ -230,6 +312,11 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
         # Vector charts/diagrams are not returned by get_text('dict') as image
         # blocks. Capture coherent drawing clusters while ignoring page rules,
         # tiny glyph fragments and full-page background shapes.
+        # Do not emit a second, partial vector crop when the page already has
+        # a composite figure. The crop above contains the complete diagram.
+        if result.composite_regions_by_page.get(page_number):
+            continue
+
         for bbox in _vector_illustration_regions(page, result.elements_by_page.get(page_number, [])):
             rendered = _render_image_rectangle(page, bbox, scale=2.0, margin=5.0)
             if rendered is None or _is_low_information_image(rendered[0]):
@@ -238,6 +325,182 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
 
     return result
 
+
+
+def _is_designed_cover_page(page: fitz.Page) -> bool:
+    """Detect a designed first page whose large image layers form its cover.
+
+    A full-page scanned document page must not be mistaken for a cover. Require
+    sparse selectable title-page text as well as a dominant image placement.
+    """
+    try:
+        visible_text = page.get_text("text", sort=False).strip()
+    except Exception:
+        visible_text = ""
+    if not visible_text or len(re.sub(r"\s+", "", visible_text)) > 500:
+        return False
+
+    page_area = max(1.0, float(page.rect.width * page.rect.height))
+    try:
+        for image_info in page.get_images(full=True):
+            xref = int(image_info[0])
+            if xref <= 0:
+                continue
+            for placement in page.get_image_rects(xref):
+                visible = fitz.Rect(placement) & page.rect
+                if visible.width * visible.height / page_area >= 0.60:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _is_running_footer_text(value: str) -> bool:
+    """Recognize short section labels fused to a printed page number."""
+    normalized = _normalize_pdf_text(value).strip()
+    return bool(
+        re.fullmatch(r"[A-Z][A-Z0-9 &’'\-]{2,70}\s+\d{1,4}", normalized)
+        or re.fullmatch(r"\d{1,4}\s+[A-Z][A-Z0-9 &’'\-]{2,70}", normalized)
+    )
+
+
+def _has_full_page_image_placement(page: fitz.Page, *, coverage_threshold: float = 0.88) -> bool:
+    """Return True when a source image XObject occupies almost all of a page."""
+    page_rect = page.rect
+    page_area = max(1.0, float(page_rect.width * page_rect.height))
+    try:
+        for image_info in page.get_images(full=True):
+            xref = int(image_info[0])
+            if xref <= 0:
+                continue
+            for placement in page.get_image_rects(xref):
+                visible = fitz.Rect(placement) & page_rect
+                if max(0.0, visible.width * visible.height) / page_area >= coverage_threshold:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _curved_glyph_figure_region(
+    page_data: dict,
+    *,
+    page_width: float,
+    page_height: float,
+) -> tuple[float, float, float, float] | None:
+    """Find circular/curved diagram labels stored as individual capital glyphs."""
+    candidates: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
+    for block in page_data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                value = str(span.get("text", "")).strip()
+                if len(value) != 1 or not value.isalpha() or not value.isupper():
+                    continue
+                bbox = _safe_bbox(span.get("bbox"), page_width, page_height)
+                if bbox[2] - bbox[0] < 2 or bbox[3] - bbox[1] < 3:
+                    continue
+                key = (str(span.get("font", "")), round(float(span.get("size", 0.0) or 0.0) * 2))
+                candidates.setdefault(key, []).append(bbox)
+
+    possible: list[tuple[int, float, tuple[float, float, float, float]]] = []
+    for boxes in candidates.values():
+        if len(boxes) < 8:
+            continue
+        union = _union_bbox(boxes)
+        width, height = union[2] - union[0], union[3] - union[1]
+        if width < page_width * 0.20 or height < page_height * 0.16:
+            continue
+        aspect = width / max(height, 1.0)
+        # Circular labels occupy a broad two-dimensional footprint; a vertical
+        # list of isolated letters has a narrow footprint and fails this gate.
+        if not 0.62 <= aspect <= 2.15:
+            continue
+        if height < page_height * 0.19 or width < page_width * 0.25:
+            continue
+        possible.append((len(boxes), width * height, union))
+
+    if not possible:
+        return None
+    _, _, glyph_bbox = max(possible, key=lambda item: (item[0], item[1]))
+    pad_x = max(26.0, page_width * 0.055)
+    pad_y = max(22.0, page_height * 0.035)
+    return (
+        max(0.0, glyph_bbox[0] - pad_x),
+        max(0.0, glyph_bbox[1] - pad_y),
+        min(page_width, glyph_bbox[2] + pad_x),
+        min(page_height, glyph_bbox[3] + pad_y),
+    )
+
+
+def _stacked_band_figure_region(
+    page_data: dict,
+    *,
+    page_width: float,
+    page_height: float,
+) -> tuple[float, float, float, float] | None:
+    """Find aligned, progressively wider image strips forming one pyramid/chart."""
+    boxes: list[tuple[float, float, float, float]] = []
+    seen: list[tuple[float, float, float, float]] = []
+    for block in page_data.get("blocks", []):
+        if block.get("type") != 1:
+            continue
+        bbox = _safe_bbox(block.get("bbox"), page_width, page_height)
+        width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        if width < 24 or height < 18 or width / max(height, 1.0) < 1.2:
+            continue
+        if any(_bbox_overlap_ratio(bbox, old) >= 0.94 for old in seen):
+            continue
+        seen.append(bbox)
+        boxes.append(bbox)
+    if len(boxes) < 5:
+        return None
+
+    best: list[tuple[float, float, float, float]] = []
+    best_score = 0.0
+    tolerance = max(16.0, page_width * 0.045)
+    for center in [(b[0] + b[2]) / 2.0 for b in boxes]:
+        group = [b for b in boxes if abs((b[0] + b[2]) / 2.0 - center) <= tolerance]
+        if len(group) < 5:
+            continue
+        group.sort(key=lambda b: b[1])
+        widths = [b[2] - b[0] for b in group]
+        vertical_span = group[-1][3] - group[0][1]
+        if vertical_span < page_height * 0.24 or max(widths) / max(min(widths), 1.0) < 2.2:
+            continue
+        monotonic = sum(1 for a, b in zip(widths, widths[1:]) if b >= a * 0.92)
+        if monotonic < max(3, len(widths) - 2):
+            continue
+        score = len(group) * (max(widths) / max(min(widths), 1.0)) * vertical_span
+        if score > best_score:
+            best_score, best = score, group
+
+    if not best:
+        return None
+    union = _union_bbox(best)
+    return (
+        max(0.0, union[0] - max(24.0, page_width * 0.04)),
+        # The source pyramid has a two-line title above the first image strip;
+        # include both lines instead of cropping the title's upper half.
+        max(0.0, union[1] - 122.0),
+        min(page_width, union[2] + max(70.0, page_width * 0.11)),
+        min(page_height, union[3] + 26.0),
+    )
+
+
+def _element_is_inside_composite(
+    element: DocumentElement,
+    region: tuple[float, float, float, float],
+) -> bool:
+    """Whether an item is already represented by the rendered composite crop."""
+    if element.kind == "image" and all(abs(a - b) <= 1.0 for a, b in zip(element.bbox, region)):
+        return False
+    if _bbox_overlap_ratio(element.bbox, region) >= 0.28:
+        return True
+    center_x = (element.bbox[0] + element.bbox[2]) / 2.0
+    center_y = (element.bbox[1] + element.bbox[3]) / 2.0
+    return element.kind == "text" and region[0] <= center_x <= region[2] and region[1] <= center_y <= region[3]
 
 def _is_tiny_or_decorative_bbox(
     bbox: tuple[float, float, float, float],
@@ -617,6 +880,8 @@ def extract_text_from_pdf(
 
     for page_index, (page, blocks, width, height) in enumerate(raw_pages):
         positioned: list[tuple[DocumentElement, int]] = []
+        if image_extraction.cover_page_suppressed and page_index == 0:
+            blocks = []
         for block_index, block in enumerate(blocks):
             bbox = _safe_bbox(block.get("bbox"), width, height)
             block_type = block.get("type")
@@ -638,6 +903,12 @@ def extract_text_from_pdf(
             page_width=width,
         )
         ordered = _deduplicate_overlapping_text_elements(ordered)
+        composite_regions = image_extraction.composite_regions_by_page.get(page_index + 1, [])
+        if composite_regions:
+            ordered = [
+                element for element in ordered
+                if not any(_element_is_inside_composite(element, region) for region in composite_regions)
+            ]
         # Contents pages use deliberate row spacing and right-aligned page
         # numbers. Do not merge those independent rows into prose paragraphs.
         if not _is_toc_page_elements(ordered):
@@ -764,7 +1035,9 @@ def _remove_repeated_page_matter(pages: list[ExtractedPage]) -> None:
 
     # Use a small fixed floor and cap the threshold for long books: a
     # chapter-specific running head may only repeat on a subset of pages.
-    repeat_threshold = max(3, min(8, int(len(pages) * 0.03 + 0.999)))
+    # Chapter-specific running headers may only recur within one chapter, so
+    # long books need a lower threshold than a percentage of total page count.
+    repeat_threshold = 3
     repeated = {
         value for value, page_numbers in occurrences.items()
         if len(page_numbers) >= repeat_threshold
@@ -783,6 +1056,11 @@ def _remove_repeated_page_matter(pages: list[ExtractedPage]) -> None:
                 kept.append(element)
                 continue
             text = element.text.strip()
+            # In this source, printed folios are fused with section labels
+            # (e.g. "PREFACE 14" / "ADHERENCE 30") in the bottom margin.
+            # These are navigation furniture, not reading text.
+            if element.bbox[1] >= page.height * 0.94 and _is_running_footer_text(text):
+                continue
             near_edge = (
                 element.bbox[1] <= page.height * 0.12
                 or element.bbox[3] >= page.height * 0.88
@@ -962,10 +1240,18 @@ def detect_document_structure(
     if len(outline_entries) >= 2:
         starts: list[tuple[int, str]] = []
         for title, page_number in outline_entries:
-            candidates = [
+            # Start at the first extractable item on the bookmarked page,
+            # including a full-page section-divider image. Requiring text here
+            # silently discarded designed chapter openers.
+            same_page = [
                 index for index, element in enumerate(flat_elements)
-                if element.page_number >= page_number and element.kind == "text"
+                if element.page_number == page_number
             ]
+            later_page = [
+                index for index, element in enumerate(flat_elements)
+                if element.page_number > page_number
+            ]
+            candidates = same_page or later_page
             if not candidates:
                 continue
             position = candidates[0]
@@ -1067,6 +1353,8 @@ def _usable_outline_entries(
         cleaned_title = _normalize_pdf_text(title).strip()
         if not cleaned_title or page_number in seen_pages:
             continue
+        if cleaned_title.casefold() in {"toc", "table of contents"}:
+            cleaned_title = "Contents"
         output.append((cleaned_title[:120], page_number))
         seen_pages.add(page_number)
     return output

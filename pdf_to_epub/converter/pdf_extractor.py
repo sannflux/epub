@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable, Literal
 
 import fitz
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageStat, UnidentifiedImageError
 
 from .validators import PDFValidationError, validate_pdf
 
@@ -146,7 +146,7 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
 
     result = ImageExtraction()
     total_bytes = 0
-    unreadable_pages: set[int] = set()
+    skipped_image_pages: set[int] = set()
 
     for page_index in range(document.page_count):
         page = document.load_page(page_index)
@@ -170,7 +170,10 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
             )
             normalized_image = _normalize_block_image(document, page, block, bbox)
             if normalized_image is None:
-                unreadable_pages.add(page_number)
+                # Low-information background textures are commonly exposed
+                # by PDFs as image blocks even when they are only decorative
+                # paper grain. They are not useful as stand-alone EPUB figures.
+                skipped_image_pages.add(page_number)
                 continue
 
             normalized, extension, media_type = normalized_image
@@ -211,9 +214,9 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
             ):
                 existing.append(image_element)
 
-    for page_number in sorted(unreadable_pages):
+    for page_number in sorted(skipped_image_pages):
         result.warnings.append(
-            f"Page {page_number}: one or more embedded images could not be decoded and were skipped."
+            f"Page {page_number}: a blank or unsupported image block was omitted."
         )
 
     return result
@@ -225,12 +228,31 @@ def _normalize_block_image(
     block: dict,
     bbox: tuple[float, float, float, float],
 ) -> tuple[bytes, str, str] | None:
-    """Decode an image block, trying its bytes, matching XObjects, then rendering."""
+    """Decode an image block, recovering vector overlays when needed.
+
+    Some PDF pages place a low-detail texture image underneath vector artwork.
+    Extracting only the raster XObject makes that figure look blank in an EPUB.
+    Keep a good embedded image at its original quality, but when it is nearly
+    uniform, render the displayed rectangle from the page so vector overlays,
+    masks, and compositing are captured. If the rendered result is still
+    nearly uniform, omit it rather than inserting a large blank rectangle.
+    """
 
     direct_data = block.get("image")
     direct = _try_normalize_image(direct_data) if direct_data else None
     if direct is not None:
-        return direct
+        if not _is_low_information_image(direct[0]):
+            return direct
+
+        # A near-white/near-uniform XObject is often just a paper texture or
+        # transparency mask. Render the actual page area before deciding that
+        # the image is blank; vector artwork may be layered over it.
+        rendered = _render_image_rectangle(page, bbox)
+        if rendered is not None:
+            if _is_low_information_image(rendered[0]):
+                return None
+            return rendered
+        return None
 
     candidate_xrefs: list[int] = []
     try:
@@ -264,12 +286,31 @@ def _normalize_block_image(
             extracted = document.extract_image(xref)
             decoded = _try_normalize_image(extracted.get("image"))
             if decoded is not None:
-                return decoded
+                if not _is_low_information_image(decoded[0]):
+                    return decoded
+                rendered = _render_image_rectangle(page, bbox)
+                if rendered is not None:
+                    if _is_low_information_image(rendered[0]):
+                        return None
+                    return rendered
+                return None
         except Exception:
             continue
 
     # Last-resort local fallback for unusual image encodings/masks. This only
     # rasterizes the image's bounding rectangle, not the whole PDF page.
+    rendered = _render_image_rectangle(page, bbox)
+    if rendered is not None and _is_low_information_image(rendered[0]):
+        return None
+    return rendered
+
+
+def _render_image_rectangle(
+    page: fitz.Page,
+    bbox: tuple[float, float, float, float],
+) -> tuple[bytes, str, str] | None:
+    """Render the visible page contents inside one image block's rectangle."""
+
     try:
         rectangle = fitz.Rect(bbox) & page.rect
         if rectangle.is_empty or rectangle.width <= 1 or rectangle.height <= 1:
@@ -285,6 +326,27 @@ def _normalize_block_image(
         return _try_normalize_image(pixmap.tobytes("png"))
     except Exception:
         return None
+
+
+def _is_low_information_image(raw: bytes) -> bool:
+    """Return True for near-uniform pale textures that render as blank blocks.
+
+    A small thumbnail keeps this check inexpensive for large source images.
+    The deliberately narrow threshold targets pale paper-like textures while
+    retaining diagrams, photos, and even fine black line art on white.
+    """
+
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            sample = source.convert("RGB")
+            sample.thumbnail((128, 128))
+            stats = ImageStat.Stat(sample)
+            mean = stats.mean
+            deviation = stats.stddev
+            luminance = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2]
+            return luminance >= 238 and max(deviation) <= 7.5
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return False
 
 
 def _try_normalize_image(raw: object) -> tuple[bytes, str, str] | None:
@@ -883,7 +945,7 @@ def _can_merge_lines(
         return False
     if not previous.text or not current.text:
         return False
-    if re.match(r"^\s*(?:[•▪◦*-]|\d+[.)]|[A-Za-z][.)])\s+", current.text):
+    if re.match(r"^\s*(?:[•▪◦*-]|(?:\}\s*){2,}|\d+[.)]|[A-Za-z][.)])\s+", current.text):
         return False
 
     alignment_tolerance = max(4.0, page_width * 0.01)

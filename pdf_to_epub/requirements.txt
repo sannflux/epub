@@ -1,0 +1,8 @@
+# Python 3.11+ recommended. PyMuPDF 1.x is pinned intentionally for its stable
+# Page.get_text('dict') and Document APIs used by this project.
+streamlit==1.68.0
+PyMuPDF>=1.24.0,<2.0
+EbookLib==0.21
+Pillow>=10.0,<14.0
+pytesseract>=0.3.10,<0.4
+pytest>=8.0,<10.0

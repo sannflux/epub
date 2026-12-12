@@ -8,6 +8,7 @@ import posixpath
 import re
 import uuid
 import zipfile
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
@@ -69,6 +70,43 @@ figcaption {
   color: #555;
   margin-top: 0.4em;
 }
+.toc-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 0.28em;
+  margin: 0 0 0.38em;
+  text-indent: 0;
+  line-height: 1.35;
+  break-inside: avoid;
+}
+.toc-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toc-leader {
+  flex: 1 1 1em;
+  min-width: 0.75em;
+  border-bottom: 1px dotted currentColor;
+  transform: translateY(-0.22em);
+}
+.toc-page {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+ul.pdf-list {
+  margin: 0.6em 0 1em;
+  padding-left: 1.45em;
+  line-height: 1.55;
+}
+ul.pdf-list li {
+  margin: 0.32em 0;
+  padding-left: 0.12em;
+}
+ul.pdf-list li p {
+  margin: 0;
+  text-indent: 0;
+}
 """
 
 
@@ -107,7 +145,6 @@ def create_epub(
         "description",
         "Reflowable EPUB generated from an uploaded PDF. Text, headings, and available images were extracted locally.",
     )
-    book.add_metadata(None, "meta", _epub_timestamp(), {"property": "dcterms:modified"})
 
     # Add a real EPUB 3 cover-image resource and a cover XHTML page. Google Play
     # Books requires the EPUB to contain a front-cover image.
@@ -174,6 +211,9 @@ def create_epub(
     epub_bytes = output.getvalue()
     if not epub_bytes:
         raise RuntimeError("EPUB generation returned an empty file.")
+    # Normalize the final package rather than trusting a particular EbookLib
+    # release to emit exactly one unrefined modification timestamp.
+    epub_bytes = _normalize_modified_metadata(epub_bytes)
     validate_epub(epub_bytes)
     return epub_bytes
 
@@ -273,6 +313,33 @@ def validate_epub(epub_bytes: bytes) -> None:
             ) is None:
                 raise EPUBValidationError("The EPUB unique identifier metadata is missing.")
 
+            # EPUB 3 requires exactly one unrefined dcterms:modified property.
+            # EbookLib writes this automatically; adding another one here would
+            # make the package invalid and can cause reading apps to reject it.
+            modified_properties = [
+                node
+                for node in package.findall(".//opf:metadata/opf:meta", namespace)
+                if node.attrib.get("property") == "dcterms:modified"
+                and "refines" not in node.attrib
+            ]
+            if len(modified_properties) != 1:
+                raise EPUBValidationError(
+                    "The EPUB metadata must contain exactly one dcterms:modified date."
+                )
+            modified_value = (modified_properties[0].text or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", modified_value):
+                raise EPUBValidationError(
+                    "The EPUB dcterms:modified date must use UTC format YYYY-MM-DDThh:mm:ssZ."
+                )
+            from datetime import datetime
+
+            try:
+                datetime.strptime(modified_value, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError as exc:
+                raise EPUBValidationError(
+                    "The EPUB dcterms:modified date is not a valid UTC date and time."
+                ) from exc
+
             manifest: dict[str, str] = {}
             manifest_types: dict[str, str] = {}
             nav_items: list[str] = []
@@ -353,10 +420,102 @@ def validate_epub(epub_bytes: bytes) -> None:
         raise EPUBValidationError(f"The generated EPUB package is invalid: {exc}") from exc
 
 
+def _normalize_modified_metadata(epub_bytes: bytes) -> bytes:
+    """Ensure the final OPF has exactly one valid unrefined modified date.
+
+    EbookLib versions and downstream packaging steps have not always agreed
+    on whether this metadata is added automatically. Normalize the written
+    ZIP so the EPUB 3 package is deterministic and validator-safe.
+    """
+
+    opf_ns = "http://www.idpf.org/2007/opf"
+    container_ns = "urn:oasis:names:tc:opendocument:xmlns:container"
+    modified_property = "dcterms:modified"
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as source:
+            infos = source.infolist()
+            if not infos or infos[0].filename != "mimetype":
+                raise EPUBValidationError("The EPUB mimetype file must be the first ZIP entry.")
+            contents = {info.filename: source.read(info.filename) for info in infos}
+
+        container = ET.fromstring(contents["META-INF/container.xml"])
+        rootfile = container.find(f".//{{{container_ns}}}rootfile")
+        if rootfile is None or not rootfile.get("full-path"):
+            raise EPUBValidationError("The EPUB container does not identify a package document.")
+        opf_path = rootfile.get("full-path")
+        if opf_path not in contents:
+            raise EPUBValidationError("The EPUB package document is missing.")
+
+        package = ET.fromstring(contents[opf_path])
+        metadata = package.find(f"{{{opf_ns}}}metadata")
+        if metadata is None:
+            raise EPUBValidationError("The EPUB metadata section is missing.")
+
+        modified_nodes = [
+            node
+            for node in metadata.findall(f"{{{opf_ns}}}meta")
+            if node.get("property") == modified_property and "refines" not in node.attrib
+        ]
+        if modified_nodes:
+            keep = modified_nodes[0]
+            for duplicate in modified_nodes[1:]:
+                metadata.remove(duplicate)
+            value = (keep.text or "").strip()
+            try:
+                datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                keep.text = now_utc
+        else:
+            keep = ET.SubElement(metadata, f"{{{opf_ns}}}meta", {"property": modified_property})
+            keep.text = now_utc
+
+        ET.register_namespace("", opf_ns)
+        ET.register_namespace("dc", "http://purl.org/dc/elements/1.1/")
+        ET.register_namespace("opf", opf_ns)
+        contents[opf_path] = ET.tostring(
+            package,
+            encoding="utf-8",
+            xml_declaration=True,
+        )
+
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as destination:
+            for info in infos:
+                if info.filename == "mimetype":
+                    info.compress_type = zipfile.ZIP_STORED
+                    contents[info.filename] = b"application/epub+zip"
+                destination.writestr(info, contents[info.filename])
+        return output.getvalue()
+    except EPUBValidationError:
+        raise
+    except (KeyError, zipfile.BadZipFile, ET.ParseError, OSError, ValueError) as exc:
+        raise EPUBValidationError(f"Could not normalize EPUB modification metadata: {exc}") from exc
+
+
 def _render_chapter(plan: ChapterPlan, images: dict) -> str:
     fragments: list[str] = []
     has_own_title = False
+    list_items: list[str] = []
+
+    def flush_list() -> None:
+        if list_items:
+            fragments.append('<ul class="pdf-list">' + "".join(
+                f"<li>{item}</li>" for item in list_items
+            ) + "</ul>")
+            list_items.clear()
+
     for element in plan.elements:
+        if element.kind == "text":
+            span_text = "".join(span.text for span in element.spans)
+            marker = _leading_pdf_bullet_length(span_text)
+            if marker:
+                list_items.append(_render_span_range(element.spans, marker, len(span_text)).strip())
+                continue
+
+        flush_list()
+
         if element.kind == "image":
             if element.image_name not in images:
                 continue
@@ -372,6 +531,12 @@ def _render_chapter(plan: ChapterPlan, images: dict) -> str:
         text = _render_spans(element)
         if not text:
             continue
+
+        toc_entries = _render_toc_entries(element)
+        if toc_entries:
+            fragments.extend(toc_entries)
+            continue
+
         if element.heading_level:
             level = min(3, max(1, element.heading_level))
             fragments.append(f"<h{level}>{text}</h{level}>")
@@ -380,15 +545,34 @@ def _render_chapter(plan: ChapterPlan, images: dict) -> str:
         else:
             fragments.append(f"<p>{text}</p>")
 
+    flush_list()
+
     if not has_own_title:
         fragments.insert(0, f"<h1>{html.escape(plan.title)}</h1>")
     return "\n".join(fragments)
 
 
 def _render_spans(element: DocumentElement) -> str:
+    raw_text = "".join(span.text for span in element.spans)
+    start = len(raw_text) - len(raw_text.lstrip())
+    end = len(raw_text.rstrip())
+    return _render_span_range(element.spans, start, end).strip()
+
+
+def _render_span_range(spans, start: int, end: int) -> str:
+    """Render a character range while preserving emphasis across PDF spans."""
+
     rendered: list[str] = []
-    for span in element.spans:
-        value = html.escape(span.text, quote=False)
+    offset = 0
+    for span in spans:
+        span_start = offset
+        span_end = offset + len(span.text)
+        offset = span_end
+        clip_start = max(start, span_start)
+        clip_end = min(end, span_end)
+        if clip_start >= clip_end:
+            continue
+        value = html.escape(span.text[clip_start - span_start : clip_end - span_start], quote=False)
         if not value:
             continue
         if span.italic:
@@ -396,7 +580,65 @@ def _render_spans(element: DocumentElement) -> str:
         if span.bold:
             value = f"<strong>{value}</strong>"
         rendered.append(value)
-    return "".join(rendered).strip()
+    return "".join(rendered)
+
+
+_PDF_BULLET_PREFIX = re.compile(r"^\s*(?:\}\s*){2,}")
+_TOC_LEADER = re.compile(r"[.·…]{3,}\s*\d{1,4}(?=\s|$)")
+
+
+def _leading_pdf_bullet_length(text: str) -> int:
+    """Return the length of the PDF's mis-decoded double-brace bullet marker."""
+
+    match = _PDF_BULLET_PREFIX.match(text)
+    return match.end() if match else 0
+
+
+def _render_toc_entries(element: DocumentElement) -> list[str] | None:
+    """Render dotted-leader TOC text as responsive label/leader/page rows.
+
+    PyMuPDF often merges multiple visually separate TOC rows into one text
+    block. Split at each dotted leader followed by a page number, while slicing
+    the original spans so bold/italic formatting is retained.
+    """
+
+    text = "".join(span.text for span in element.spans)
+    leading = len(text) - len(text.lstrip())
+    trailing = len(text.rstrip())
+    text = text[leading:trailing]
+    matches = list(_TOC_LEADER.finditer(text))
+    if not matches:
+        return None
+
+    entries: list[str] = []
+    cursor = 0
+    for match in matches:
+        label_start = leading + cursor
+        label_end = leading + match.start()
+        while label_start < label_end and text[label_start].isspace():
+            label_start += 1
+        while label_end > label_start and text[label_end - 1].isspace():
+            label_end -= 1
+        page_match = re.search(r"\d{1,4}\s*$", match.group())
+        if label_start >= label_end or page_match is None:
+            cursor = match.end()
+            continue
+
+        page_start = leading + match.start() + page_match.start()
+        page_end = leading + match.end()
+        label_html = _render_span_range(element.spans, label_start, label_end).strip()
+        page_html = _render_span_range(element.spans, page_start, page_end).strip()
+        if label_html and page_html:
+            entries.append(
+                '<p class="toc-entry">'
+                f'<span class="toc-label">{label_html}</span>'
+                '<span class="toc-leader" aria-hidden="true"></span>'
+                f'<span class="toc-page">{page_html}</span>'
+                '</p>'
+            )
+        cursor = match.end()
+
+    return entries or None
 
 
 def _xhtml_document(*, title: str, body: str) -> str:
@@ -434,10 +676,3 @@ def _safe_id(value: str) -> str:
 
 def _clean_text(value: str) -> str:
     return " ".join(str(value or "").replace("\x00", " ").split()).strip()[:300]
-
-
-def _epub_timestamp() -> str:
-    # Ebook metadata expects an ISO-8601 UTC timestamp.
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

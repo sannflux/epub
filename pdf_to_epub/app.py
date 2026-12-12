@@ -90,7 +90,7 @@ def main() -> None:
     stats_col1, stats_col2, stats_col3 = st.columns(3)
     stats_col1.metric("Extracted characters", f"{preview_document.character_count:,}")
     stats_col2.metric("Extracted words", f"{preview_document.word_count:,}")
-    stats_col3.metric("Images found", f"{preview_document.image_count:,}")
+    stats_col3.metric("Figures found", f"{preview_document.image_count:,}")
     for warning in preview_document.warnings:
         st.warning(warning)
 
@@ -225,7 +225,7 @@ def main() -> None:
         sum_col1, sum_col2, sum_col3 = st.columns(3)
         sum_col1.metric("Text characters", f"{result['character_count']:,}")
         sum_col2.metric("Words", f"{result['word_count']:,}")
-        sum_col3.metric("Images", f"{result['image_count']:,}")
+        sum_col3.metric("Figures", f"{result['image_count']:,}")
         st.write(
             f"**Chapters:** {result['chapter_count']}  ·  "
             f"**Pages with selectable/OCR text:** {result['pages_with_text']}/{result['page_count']}  ·  "

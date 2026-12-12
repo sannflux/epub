@@ -1,0 +1,373 @@
+"""Generate and structurally validate one reflowable EPUB 3 file."""
+
+from __future__ import annotations
+
+import html
+import io
+import posixpath
+import re
+import uuid
+import zipfile
+from pathlib import PurePosixPath
+from urllib.parse import urlsplit
+from xml.etree import ElementTree as ET
+
+try:
+    from ebooklib import epub
+except ImportError:  # Keep validation utilities importable when the optional writer is missing.
+    epub = None  # type: ignore[assignment]
+
+from .pdf_extractor import ChapterPlan, DocumentElement, ExtractedDocument, detect_document_structure
+from .validators import EPUBValidationError
+
+EPUB_LANGUAGE = "en"
+CSS_CONTENT = """\
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body {
+  margin: 5%;
+  line-height: 1.62;
+  font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+  font-size: 1em;
+  color: #222;
+  overflow-wrap: break-word;
+}
+h1, h2, h3 {
+  line-height: 1.25;
+  font-family: sans-serif;
+  page-break-after: avoid;
+  break-after: avoid;
+  margin: 1.7em 0 0.7em;
+}
+h1 { font-size: 1.7em; }
+h2 { font-size: 1.4em; }
+h3 { font-size: 1.15em; }
+p {
+  margin: 0 0 0.9em;
+  text-indent: 1.15em;
+  orphans: 2;
+  widows: 2;
+}
+h1 + p, h2 + p, h3 + p, figure + p { text-indent: 0; }
+figure {
+  margin: 1.2em auto;
+  text-align: center;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+img {
+  max-width: 100%;
+  max-height: 85vh;
+  height: auto;
+  width: auto;
+  object-fit: contain;
+}
+figcaption {
+  font-size: 0.85em;
+  color: #555;
+  margin-top: 0.4em;
+}
+"""
+
+
+def create_epub(
+    document: ExtractedDocument,
+    *,
+    title: str,
+    author: str = "",
+    language: str = EPUB_LANGUAGE,
+) -> bytes:
+    """Create a single validated, reflowable EPUB 3 package in memory."""
+
+    if epub is None:
+        raise RuntimeError("EbookLib is not installed. Run 'pip install -r requirements.txt'.")
+
+    clean_title = _clean_text(title) or "Converted PDF"
+    clean_author = _clean_text(author)
+    if not document.character_count:
+        raise ValueError(
+            "No readable text was extracted. Enable OCR for scanned pages or upload a text-based PDF."
+        )
+
+    chapter_plans = detect_document_structure(document)
+    if not chapter_plans:
+        raise ValueError("No text chapters could be created from this PDF.")
+
+    book = epub.EpubBook()
+    book.version = "3.0"
+    book.set_identifier(f"urn:uuid:{uuid.uuid4()}")
+    book.set_title(clean_title)
+    book.set_language(language)
+    if clean_author:
+        book.add_author(clean_author)
+    book.add_metadata(
+        "DC",
+        "description",
+        "Reflowable EPUB generated from an uploaded PDF. Text, headings, and available images were extracted locally.",
+    )
+    book.add_metadata(None, "meta", _epub_timestamp(), {"property": "dcterms:modified"})
+
+    stylesheet = epub.EpubItem(
+        uid="book-style",
+        file_name="book.css",
+        media_type="text/css",
+        content=CSS_CONTENT.encode("utf-8"),
+    )
+    book.add_item(stylesheet)
+
+    for image_name, asset in document.images.items():
+        item = epub.EpubItem(
+            uid=f"img-{_safe_id(image_name)}",
+            file_name=f"images/{_safe_path_component(image_name)}",
+            media_type=asset.media_type,
+            content=asset.data,
+        )
+        book.add_item(item)
+
+    chapters: list[epub.EpubHtml] = []
+    for index, plan in enumerate(chapter_plans, start=1):
+        chapter = epub.EpubHtml(
+            title=plan.title,
+            file_name=f"chapter_{index:03d}.xhtml",
+            lang=language,
+        )
+        body_content = _render_chapter(plan, document.images)
+        chapter.set_content(
+            _xhtml_document(
+                title=plan.title,
+                body=body_content,
+            )
+        )
+        # Follow EbookLib's documented pattern: attach styles after set_content.
+        # Both files are at the package root, so the generated href is simple.
+        chapter.add_item(stylesheet)
+        book.add_item(chapter)
+        chapters.append(chapter)
+
+    book.toc = tuple(chapters)
+    book.spine = ["nav", *chapters]
+    book.add_item(epub.EpubNav())
+
+    output = io.BytesIO()
+    try:
+        # raise_exceptions was added to make write failures observable rather
+        # than silently returning an incomplete archive in newer EbookLib.
+        epub.write_epub(output, book, options={"raise_exceptions": True})
+    except TypeError:
+        # Compatibility with older EbookLib releases whose write_epub() does
+        # not accept raise_exceptions. The project pins >=0.21 in requirements.
+        output = io.BytesIO()
+        epub.write_epub(output, book)
+    except Exception as exc:
+        raise RuntimeError(f"EPUB generation failed: {exc}") from exc
+
+    epub_bytes = output.getvalue()
+    if not epub_bytes:
+        raise RuntimeError("EPUB generation returned an empty file.")
+    validate_epub(epub_bytes)
+    return epub_bytes
+
+
+def validate_epub(epub_bytes: bytes) -> None:
+    """Validate the EPUB ZIP, OPF manifest/spine, XHTML, and local references."""
+
+    if not epub_bytes:
+        raise EPUBValidationError("The generated EPUB is empty.")
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as archive:
+            names = set(archive.namelist())
+            if "mimetype" not in names:
+                raise EPUBValidationError("EPUB is missing the mimetype file.")
+            infos = archive.infolist()
+            if not infos or infos[0].filename != "mimetype":
+                raise EPUBValidationError("The EPUB mimetype file must be the first ZIP entry.")
+            if infos[0].compress_type != zipfile.ZIP_STORED:
+                raise EPUBValidationError("The EPUB mimetype file must be stored without compression.")
+            if archive.read("mimetype") != b"application/epub+zip":
+                raise EPUBValidationError("The EPUB mimetype value is incorrect.")
+            bad_member = archive.testzip()
+            if bad_member:
+                raise EPUBValidationError(f"The EPUB archive contains a corrupt member: {bad_member}.")
+
+            container = ET.fromstring(archive.read("META-INF/container.xml"))
+            rootfile = container.find(".//{urn:oasis:names:tc:opendocument:xmlns:container}rootfile")
+            if rootfile is None or not rootfile.attrib.get("full-path"):
+                raise EPUBValidationError("The EPUB container does not identify a package document.")
+            opf_path = rootfile.attrib["full-path"]
+            if opf_path not in names:
+                raise EPUBValidationError("The EPUB package document is missing.")
+            package = ET.fromstring(archive.read(opf_path))
+
+            namespace = {"opf": "http://www.idpf.org/2007/opf", "dc": "http://purl.org/dc/elements/1.1/"}
+            if package.attrib.get("version") != "3.0":
+                raise EPUBValidationError("The generated package is not an EPUB 3 publication.")
+            if package.find(".//dc:title", namespace) is None:
+                raise EPUBValidationError("The EPUB title metadata is missing.")
+            if package.find(".//dc:language", namespace) is None:
+                raise EPUBValidationError("The EPUB language metadata is missing.")
+            unique_identifier = package.attrib.get("unique-identifier", "")
+            if not unique_identifier or package.find(
+                f".//dc:identifier[@id='{unique_identifier}']", namespace
+            ) is None:
+                raise EPUBValidationError("The EPUB unique identifier metadata is missing.")
+
+            manifest: dict[str, str] = {}
+            nav_items: list[str] = []
+            for item in package.findall(".//opf:manifest/opf:item", namespace):
+                item_id = item.attrib.get("id", "")
+                href = item.attrib.get("href", "")
+                if not item_id or not href:
+                    raise EPUBValidationError("The EPUB manifest contains an incomplete item.")
+                resolved = _resolve_archive_path(opf_path, href)
+                if resolved not in names:
+                    raise EPUBValidationError(f"An EPUB manifest resource is missing: {resolved}")
+                manifest[item_id] = resolved
+                if "nav" in item.attrib.get("properties", "").split():
+                    nav_items.append(resolved)
+
+            if not nav_items:
+                raise EPUBValidationError("The EPUB 3 navigation document is missing from the manifest.")
+            nav_root = ET.fromstring(archive.read(nav_items[0]))
+            xhtml_ns = "http://www.w3.org/1999/xhtml"
+            epub_ns = "http://www.idpf.org/2007/ops"
+            toc_nav = [
+                node for node in nav_root.iter(f"{{{xhtml_ns}}}nav")
+                if "toc" in node.attrib.get(f"{{{epub_ns}}}type", "").split()
+            ]
+            if not toc_nav or not any(node.iter(f"{{{xhtml_ns}}}a") for node in toc_nav):
+                raise EPUBValidationError("The EPUB navigation document has no table of contents links.")
+
+            spine = package.find(".//opf:spine", namespace)
+            if spine is None:
+                raise EPUBValidationError("The EPUB spine is missing.")
+            spine_ids = [item.attrib.get("idref", "") for item in spine.findall("opf:itemref", namespace)]
+            if not spine_ids:
+                raise EPUBValidationError("The EPUB spine contains no reading content.")
+            for item_id in spine_ids:
+                if item_id not in manifest:
+                    raise EPUBValidationError(f"The EPUB spine references an unknown item: {item_id}")
+            if not any(
+                item_id != next((key for key, value in manifest.items() if value == nav_items[0]), "")
+                and manifest[item_id].lower().endswith((".xhtml", ".html"))
+                for item_id in spine_ids
+            ):
+                raise EPUBValidationError("The EPUB spine contains no readable chapter documents.")
+
+            # Parse every XHTML resource and verify its local image/link targets.
+            for archive_path in manifest.values():
+                if not archive_path.lower().endswith((".xhtml", ".html")):
+                    continue
+                try:
+                    root = ET.fromstring(archive.read(archive_path))
+                except ET.ParseError as exc:
+                    raise EPUBValidationError(f"An EPUB XHTML file is malformed: {archive_path}") from exc
+                for node in root.iter():
+                    for attribute in ("href", "src"):
+                        reference = node.attrib.get(attribute)
+                        if not reference:
+                            continue
+                        parsed = urlsplit(reference)
+                        if parsed.scheme or parsed.netloc or reference.startswith("#"):
+                            continue
+                        target = _resolve_archive_path(archive_path, parsed.path)
+                        if target and target not in names:
+                            raise EPUBValidationError(
+                                f"An EPUB document references a missing resource: {target}"
+                            )
+    except EPUBValidationError:
+        raise
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        raise EPUBValidationError(f"The generated EPUB package is invalid: {exc}") from exc
+
+
+def _render_chapter(plan: ChapterPlan, images: dict) -> str:
+    fragments: list[str] = []
+    has_own_title = False
+    for element in plan.elements:
+        if element.kind == "image":
+            if element.image_name not in images:
+                continue
+            asset = images[element.image_name]
+            src = f"images/{_safe_path_component(asset.name)}"
+            alt = f"Image from PDF page {element.page_number}"
+            fragments.append(
+                f'<figure><img src="{html.escape(src, quote=True)}" '
+                f'alt="{html.escape(alt, quote=True)}" /></figure>'
+            )
+            continue
+
+        text = _render_spans(element)
+        if not text:
+            continue
+        if element.heading_level:
+            level = min(3, max(1, element.heading_level))
+            fragments.append(f"<h{level}>{text}</h{level}>")
+            if level == 1 and not has_own_title:
+                has_own_title = True
+        else:
+            fragments.append(f"<p>{text}</p>")
+
+    if not has_own_title:
+        fragments.insert(0, f"<h1>{html.escape(plan.title)}</h1>")
+    return "\n".join(fragments)
+
+
+def _render_spans(element: DocumentElement) -> str:
+    rendered: list[str] = []
+    for span in element.spans:
+        value = html.escape(span.text, quote=False)
+        if not value:
+            continue
+        if span.italic:
+            value = f"<em>{value}</em>"
+        if span.bold:
+            value = f"<strong>{value}</strong>"
+        rendered.append(value)
+    return "".join(rendered).strip()
+
+
+def _xhtml_document(*, title: str, body: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" '
+        'xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">\n'
+        '<head>\n'
+        '<meta charset="utf-8" />\n'
+        f'<title>{html.escape(title)}</title>\n'
+        '</head>\n'
+        f'<body>{body}</body>\n'
+        '</html>'
+    )
+
+
+def _resolve_archive_path(base_file: str, href: str) -> str:
+    if not href:
+        return ""
+    joined = posixpath.normpath(posixpath.join(posixpath.dirname(base_file), href))
+    if joined.startswith("../") or joined == "..":
+        return joined
+    return joined.lstrip("/")
+
+
+def _safe_path_component(value: str) -> str:
+    name = PurePosixPath(value).name
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name) or "asset.bin"
+
+
+def _safe_id(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "-", value)[:80] or "image"
+
+
+def _clean_text(value: str) -> str:
+    return " ".join(str(value or "").replace("\x00", " ").split()).strip()[:300]
+
+
+def _epub_timestamp() -> str:
+    # Ebook metadata expects an ISO-8601 UTC timestamp.
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

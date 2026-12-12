@@ -85,6 +85,9 @@ class ImageExtraction:
 class ExtractedDocument:
     pages: list[ExtractedPage]
     images: dict[str, ImageAsset]
+    # A rasterized first-page preview is embedded as the EPUB front cover.
+    # The text content remains reflowable; this is only the normal cover asset.
+    cover_image_data: bytes | None = None
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -376,8 +379,17 @@ def extract_pdf_content(
     """Extract a PDF into in-memory text/image data and close its PDF handle."""
 
     validate_pdf(pdf_bytes)
+    cover_image_data: bytes | None = None
     try:
         with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+            # Google Play Books expects a front-cover image in submitted EPUBs.
+            # Rasterize only page 1 for the cover; the book body remains reflowable.
+            try:
+                cover_image_data = _render_front_cover(document)
+            except Exception:
+                # Cover recovery is non-fatal here; create_epub() can generate a
+                # simple typographic cover if the PDF page cannot be rendered.
+                cover_image_data = None
             images = extract_images_from_pdf(document)
             pages = extract_text_from_pdf(
                 document,
@@ -394,7 +406,44 @@ def extract_pdf_content(
         warnings.append(
             "No selectable text was found. Enable OCR for scanned pages, or use a PDF with text."
         )
-    return ExtractedDocument(pages=pages, images=images.assets, warnings=warnings)
+    return ExtractedDocument(
+        pages=pages,
+        images=images.assets,
+        cover_image_data=cover_image_data,
+        warnings=warnings,
+    )
+
+
+def _render_front_cover(document: fitz.Document) -> bytes:
+    """Render the first PDF page as a compact JPEG cover image."""
+
+    if document.page_count < 1:
+        raise ValueError("The PDF has no first page to use as a cover.")
+
+    page = document.load_page(0)
+    longest_edge = max(float(page.rect.width), float(page.rect.height))
+    if longest_edge <= 0:
+        raise ValueError("The first PDF page has invalid dimensions.")
+
+    # Aim for a 1600 px longest edge while capping scale and memory use.
+    scale = min(3.0, max(1.5, 1600.0 / longest_edge))
+    scale = min(scale, 3200.0 / longest_edge)
+    pixmap = page.get_pixmap(
+        matrix=fitz.Matrix(scale, scale),
+        colorspace=fitz.csRGB,
+        alpha=False,
+    )
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    # Keep the front cover within a conservative size for mobile readers.
+    if max(image.size) > 3200:
+        ratio = 3200 / max(image.size)
+        image = image.resize(
+            (max(1, round(image.width * ratio)), max(1, round(image.height * ratio))),
+            Image.Resampling.LANCZOS,
+        )
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=88, optimize=True, progressive=False)
+    return buffer.getvalue()
 
 
 def detect_document_structure(

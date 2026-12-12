@@ -20,6 +20,9 @@ ProgressCallback = Callable[[int, int, str], None]
 MAX_SINGLE_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_EDGE = 16_000
+MIN_IMAGE_DISPLAY_EDGE_PT = 8.0
+MIN_VECTOR_REGION_AREA_RATIO = 0.018
+MAX_VECTOR_REGION_AREA_RATIO = 0.82
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,9 @@ class TextSpan:
     italic: bool = False
     font_size: float = 0.0
     font_name: str = ""
+    # Original PDF coordinates let the extractor reconstruct whitespace when
+    # a PDF stores adjacent words as separate positioned text runs.
+    bbox: tuple[float, float, float, float] | None = None
 
 
 @dataclass
@@ -43,6 +49,8 @@ class DocumentElement:
     spans: list[TextSpan] = field(default_factory=list)
     heading_level: int | None = None
     image_name: str | None = None
+    # Keep visual line boundaries for robust contents/list reconstruction.
+    line_spans: list[list[TextSpan]] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -89,6 +97,8 @@ class ExtractedDocument:
     # The text content remains reflowable; this is only the normal cover asset.
     cover_image_data: bytes | None = None
     warnings: list[str] = field(default_factory=list)
+    # PDF bookmarks are much more reliable than guessing chapters from font size.
+    outline: list[tuple[int, str, int]] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -136,90 +146,111 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, str | int]:
 
 
 def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
-    """Extract displayed images, using XObjects or a cropped-render fallback.
+    """Extract meaningful raster images and render vector-only figures.
 
-    Some PDFs expose an image block without its encoded bytes (for example,
-    image masks or unusual inline objects). In that case, look up the image
-    XObject by its page rectangle. As a final fallback, rasterize only that
-    image block's rectangle. Unreadable-image warnings are grouped by page.
+    PyMuPDF exposes some PDF image masks as tiny image blocks. Treating every
+    block as a figure creates hundreds of meaningless EPUB images. This pass
+    filters tiny/decorative objects, composites suspicious masks against the
+    visible page, and separately captures sizeable clusters of vector drawing.
     """
 
     result = ImageExtraction()
     total_bytes = 0
-    skipped_image_pages: set[int] = set()
+
+    def store_asset(
+        page_number: int,
+        bbox: tuple[float, float, float, float],
+        normalized: tuple[bytes, str, str],
+    ) -> None:
+        nonlocal total_bytes
+        raw, extension, media_type = normalized
+        if len(raw) > MAX_SINGLE_IMAGE_BYTES:
+            result.warnings.append(
+                f"Page {page_number}: an image larger than 16 MB was skipped."
+            )
+            return
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        name = f"image_{digest}.{extension}"
+        if name not in result.assets:
+            if total_bytes + len(raw) > MAX_TOTAL_IMAGE_BYTES:
+                result.warnings.append(
+                    "Further images were skipped because the 64 MB image budget was reached."
+                )
+                return
+            result.assets[name] = ImageAsset(
+                name=name,
+                media_type=media_type,
+                data=raw,
+                page_number=page_number,
+            )
+            total_bytes += len(raw)
+
+        page_elements = result.elements_by_page.setdefault(page_number, [])
+        if not any(
+            item.kind == "image"
+            and item.image_name == name
+            and _bbox_overlap_ratio(item.bbox, bbox) >= 0.90
+            for item in page_elements
+        ):
+            page_elements.append(
+                DocumentElement(
+                    kind="image",
+                    bbox=bbox,
+                    page_number=page_number,
+                    image_name=name,
+                )
+            )
 
     for page_index in range(document.page_count):
         page = document.load_page(page_index)
         page_number = page_index + 1
+        page_width = float(page.rect.width)
+        page_height = float(page.rect.height)
         try:
             page_data = page.get_text("dict", sort=False)
         except Exception:
-            # Text extraction is performed separately; an image inspection
-            # failure should not abort conversion of readable page text.
             result.warnings.append(
                 f"Page {page_number}: image inspection failed; available text will still be converted."
             )
-            continue
+            page_data = {"blocks": []}
 
         for block in page_data.get("blocks", []):
             if block.get("type") != 1:
                 continue
 
-            bbox = _safe_bbox(
-                block.get("bbox"), float(page.rect.width), float(page.rect.height)
-            )
+            bbox = _safe_bbox(block.get("bbox"), page_width, page_height)
+            if _is_tiny_or_decorative_bbox(bbox):
+                continue
+
             normalized_image = _normalize_block_image(document, page, block, bbox)
             if normalized_image is None:
-                # Low-information background textures are commonly exposed
-                # by PDFs as image blocks even when they are only decorative
-                # paper grain. They are not useful as stand-alone EPUB figures.
-                skipped_image_pages.add(page_number)
                 continue
+            store_asset(page_number, bbox, normalized_image)
 
-            normalized, extension, media_type = normalized_image
-            if len(normalized) > MAX_SINGLE_IMAGE_BYTES:
-                result.warnings.append(
-                    f"Page {page_number}: an image larger than 16 MB was skipped."
-                )
+        # Vector charts/diagrams are not returned by get_text('dict') as image
+        # blocks. Capture coherent drawing clusters while ignoring page rules,
+        # tiny glyph fragments and full-page background shapes.
+        for bbox in _vector_illustration_regions(page, result.elements_by_page.get(page_number, [])):
+            rendered = _render_image_rectangle(page, bbox, scale=2.0, margin=5.0)
+            if rendered is None or _is_low_information_image(rendered[0]):
                 continue
-
-            digest = hashlib.sha256(normalized).hexdigest()[:16]
-            name = f"image_{digest}.{extension}"
-            if name not in result.assets:
-                if total_bytes + len(normalized) > MAX_TOTAL_IMAGE_BYTES:
-                    result.warnings.append(
-                        "Further images were skipped because the 64 MB image budget was reached."
-                    )
-                    continue
-                result.assets[name] = ImageAsset(
-                    name=name,
-                    media_type=media_type,
-                    data=normalized,
-                    page_number=page_number,
-                )
-                total_bytes += len(normalized)
-
-            image_element = DocumentElement(
-                kind="image",
-                bbox=bbox,
-                page_number=page_number,
-                image_name=name,
-            )
-            existing = result.elements_by_page.setdefault(page_number, [])
-            if not any(
-                item.kind == "image"
-                and item.image_name == name
-                and _bbox_overlap_ratio(item.bbox, bbox) >= 0.90
-                for item in existing
-            ):
-                existing.append(image_element)
-
-    for page_number in sorted(skipped_image_pages):
-        result.warnings.append(
-            f"Page {page_number}: a blank or unsupported image block was omitted."
-        )
+            store_asset(page_number, bbox, rendered)
 
     return result
+
+
+def _is_tiny_or_decorative_bbox(
+    bbox: tuple[float, float, float, float],
+) -> bool:
+    width = max(0.0, bbox[2] - bbox[0])
+    height = max(0.0, bbox[3] - bbox[1])
+    if width < MIN_IMAGE_DISPLAY_EDGE_PT or height < MIN_IMAGE_DISPLAY_EDGE_PT:
+        return True
+    # PDF templates often expose thin colored rules and divider bars as image
+    # XObjects. They are page decoration, not standalone illustrations.
+    area = width * height
+    aspect = max(width / max(height, 0.1), height / max(width, 0.1))
+    return aspect > 16.0 and area < 3_500.0
 
 
 def _normalize_block_image(
@@ -228,29 +259,25 @@ def _normalize_block_image(
     block: dict,
     bbox: tuple[float, float, float, float],
 ) -> tuple[bytes, str, str] | None:
-    """Decode an image block, recovering vector overlays when needed.
+    """Decode an image block, recovering page-composited masks and overlays."""
 
-    Some PDF pages place a low-detail texture image underneath vector artwork.
-    Extracting only the raster XObject makes that figure look blank in an EPUB.
-    Keep a good embedded image at its original quality, but when it is nearly
-    uniform, render the displayed rectangle from the page so vector overlays,
-    masks, and compositing are captured. If the rendered result is still
-    nearly uniform, omit it rather than inserting a large blank rectangle.
-    """
+    if _is_tiny_or_decorative_bbox(bbox):
+        return None
 
     direct_data = block.get("image")
     direct = _try_normalize_image(direct_data) if direct_data else None
     if direct is not None:
+        # PDF exporters often represent glyph masks and tiny texture tiles as
+        # image XObjects, then scale them over a large page rectangle. Re-rendering
+        # those crops only magnifies the artifact, so reject the source payload.
+        if _is_tiny_image_payload(direct[0]) or _is_uniform_image_payload(direct[0]):
+            return None
         if not _is_low_information_image(direct[0]):
             return direct
-
-        # A near-white/near-uniform XObject is often just a paper texture or
-        # transparency mask. Render the actual page area before deciding that
-        # the image is blank; vector artwork may be layered over it.
-        rendered = _render_image_rectangle(page, bbox)
-        if rendered is not None:
-            if _is_low_information_image(rendered[0]):
-                return None
+        # Re-render the visible page crop so vector art, alpha masks and other
+        # composited layers are included rather than exporting a blank XObject.
+        rendered = _render_image_rectangle(page, bbox, scale=2.0, margin=3.0)
+        if rendered is not None and not _is_low_information_image(rendered[0]):
             return rendered
         return None
 
@@ -262,8 +289,8 @@ def _normalize_block_image(
     except (TypeError, ValueError):
         pass
 
-    # `get_text('dict')` does not always include an xref. Match image XObjects
-    # by their placement rectangle rather than guessing from image-list order.
+    # A block may omit its xref. Match the actual placement rectangle instead
+    # of guessing by the order of page.get_images().
     try:
         for image_info in page.get_images(full=True):
             xref = int(image_info[0])
@@ -285,40 +312,150 @@ def _normalize_block_image(
         try:
             extracted = document.extract_image(xref)
             decoded = _try_normalize_image(extracted.get("image"))
-            if decoded is not None:
-                if not _is_low_information_image(decoded[0]):
-                    return decoded
-                rendered = _render_image_rectangle(page, bbox)
-                if rendered is not None:
-                    if _is_low_information_image(rendered[0]):
-                        return None
-                    return rendered
+            if decoded is not None and (
+                _is_tiny_image_payload(decoded[0]) or _is_uniform_image_payload(decoded[0])
+            ):
                 return None
+            if decoded is not None and not _is_low_information_image(decoded[0]):
+                return decoded
+            # A low-information or mask-like XObject is only useful when the
+            # complete displayed crop contains the missing visual content.
+            rendered = _render_image_rectangle(page, bbox, scale=2.0, margin=3.0)
+            if rendered is not None and not _is_low_information_image(rendered[0]):
+                return rendered
+            return None
         except Exception:
             continue
 
-    # Last-resort local fallback for unusual image encodings/masks. This only
-    # rasterizes the image's bounding rectangle, not the whole PDF page.
-    rendered = _render_image_rectangle(page, bbox)
-    if rendered is not None and _is_low_information_image(rendered[0]):
+    rendered = _render_image_rectangle(page, bbox, scale=2.0, margin=3.0)
+    if rendered is None or _is_low_information_image(rendered[0]):
         return None
     return rendered
 
 
+def _vector_illustration_regions(
+    page: fitz.Page,
+    existing_images: list[DocumentElement],
+) -> list[tuple[float, float, float, float]]:
+    """Find coherent groups of vector paths that look like figures or charts."""
+
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+    page_width = float(page.rect.width)
+    page_height = float(page.rect.height)
+    page_area = max(1.0, page_width * page_height)
+
+    candidates: list[tuple[tuple[float, float, float, float], int]] = []
+    for drawing in drawings:
+        rect = drawing.get("rect")
+        if rect is None:
+            continue
+        bbox = _safe_bbox(tuple(rect), page_width, page_height)
+        width = bbox[2] - bbox[0]
+        height = bbox[3] - bbox[1]
+        if width < 2.0 or height < 2.0:
+            continue
+        area_ratio = width * height / page_area
+        if area_ratio > 0.72:
+            continue
+        items = drawing.get("items") or []
+        if not items:
+            continue
+        candidates.append((bbox, len(items)))
+
+    if not candidates:
+        return []
+
+    # Union nearby path boxes. A chart can consist of dozens of separate lines,
+    # but should be one raster figure in the reflowable EPUB.
+    parents = list(range(len(candidates)))
+
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(a: int, b: int) -> None:
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parents[root_b] = root_a
+
+    def near(first: tuple[float, float, float, float], second: tuple[float, float, float, float]) -> bool:
+        pad = 22.0
+        return not (
+            first[2] + pad < second[0]
+            or second[2] + pad < first[0]
+            or first[3] + pad < second[1]
+            or second[3] + pad < first[1]
+        )
+
+    # Sweep by horizontal position instead of comparing every pair. Real PDFs
+    # with outlined typography can contain thousands of drawing paths per page;
+    # an unrestricted O(n²) pass made image extraction unreasonably slow.
+    candidates.sort(key=lambda item: (item[0][0], item[0][1]))
+    pad = 22.0
+    for i, (bbox, _) in enumerate(candidates):
+        right_limit = bbox[2] + pad
+        for j in range(i + 1, len(candidates)):
+            other_bbox = candidates[j][0]
+            if other_bbox[0] > right_limit:
+                break
+            if near(bbox, other_bbox):
+                union(i, j)
+
+    groups: dict[int, list[tuple[tuple[float, float, float, float], int]]] = {}
+    for index, candidate in enumerate(candidates):
+        groups.setdefault(find(index), []).append(candidate)
+
+    regions: list[tuple[float, float, float, float]] = []
+    for group in groups.values():
+        bbox = _union_bbox(item[0] for item in group)
+        width = bbox[2] - bbox[0]
+        height = bbox[3] - bbox[1]
+        area_ratio = width * height / page_area
+        item_count = sum(item[1] for item in group)
+        if not (MIN_VECTOR_REGION_AREA_RATIO <= area_ratio <= MAX_VECTOR_REGION_AREA_RATIO):
+            continue
+        if len(group) < 2 and item_count < 8:
+            continue
+        aspect = max(width / max(height, 1.0), height / max(width, 1.0))
+        if aspect > 12 and area_ratio < 0.08:
+            continue
+        if any(_bbox_overlap_ratio(bbox, image.bbox) >= 0.72 for image in existing_images):
+            continue
+        regions.append(bbox)
+
+    # Do not emit nested/near-identical crops for the same figure.
+    unique: list[tuple[float, float, float, float]] = []
+    for bbox in sorted(regions, key=lambda value: (value[1], value[0], -(value[2] - value[0]) * (value[3] - value[1]))):
+        if any(_bbox_overlap_ratio(bbox, previous) >= 0.72 for previous in unique):
+            continue
+        unique.append(bbox)
+    return unique
+
 def _render_image_rectangle(
     page: fitz.Page,
     bbox: tuple[float, float, float, float],
+    *,
+    scale: float = 1.5,
+    margin: float = 0.0,
 ) -> tuple[bytes, str, str] | None:
-    """Render the visible page contents inside one image block's rectangle."""
+    """Render visible page contents in a crop, including nearby vector overlays."""
 
     try:
-        rectangle = fitz.Rect(bbox) & page.rect
+        rectangle = fitz.Rect(bbox)
+        if margin > 0:
+            rectangle = rectangle + (-margin, -margin, margin, margin)
+        rectangle &= page.rect
         if rectangle.is_empty or rectangle.width <= 1 or rectangle.height <= 1:
             return None
         if rectangle.width * rectangle.height > 20_000_000:
             return None
         pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(1.5, 1.5),
+            matrix=fitz.Matrix(scale, scale),
             clip=rectangle,
             colorspace=fitz.csRGB,
             alpha=False,
@@ -328,26 +465,109 @@ def _render_image_rectangle(
         return None
 
 
-def _is_low_information_image(raw: bytes) -> bool:
-    """Return True for near-uniform pale textures that render as blank blocks.
+def _is_uniform_image_payload(raw: bytes) -> bool:
+    """Identify *neutral* solid placeholders without discarding flat-color art.
 
-    A small thumbnail keeps this check inexpensive for large source images.
-    The deliberately narrow threshold targets pale paper-like textures while
-    retaining diagrams, photos, and even fine black line art on white.
+    Solid-color figures (for example, a blue swatch or a simple colored icon)
+    are still valid content. Only reject perfectly uniform near-gray/black/white
+    source masks, which are common empty XObjects in PDF exports. The strict
+    variance threshold deliberately leaves subtle paper textures for the
+    composited-crop recovery path below.
     """
 
     try:
         with Image.open(io.BytesIO(raw)) as source:
             sample = source.convert("RGB")
-            sample.thumbnail((128, 128))
+            sample.thumbnail((96, 96))
             stats = ImageStat.Stat(sample)
             mean = stats.mean
-            deviation = stats.stddev
-            luminance = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2]
-            return luminance >= 238 and max(deviation) <= 7.5
+            # A colored flat fill is meaningful; neutral solid fills are almost
+            # always blank masks/background patches rather than illustrations.
+            is_neutral = max(mean) - min(mean) <= 3.0
+            is_pixel_uniform = max(stats.stddev) <= 0.5
+            return is_neutral and is_pixel_uniform
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         return False
 
+
+def _is_tiny_image_payload(raw: bytes) -> bool:
+    """Return True for pixel masks too small to be useful as standalone figures."""
+
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            return source.width < 8 or source.height < 8 or source.width * source.height < 96
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
+def _is_low_information_image(raw: bytes) -> bool:
+    """Detect blank textures, empty image masks, and hollow frame artifacts."""
+
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.width < 8 or source.height < 8:
+                return True
+            source.load()
+            # Fully transparent XObjects and near-empty alpha masks can look
+            # black when decoded directly even though nothing is visible.
+            alpha = source.convert("RGBA").getchannel("A")
+            alpha_extrema = alpha.getextrema()
+            if alpha_extrema[1] <= 5:
+                return True
+            if alpha_extrema[0] < 255 and alpha.getbbox() is None:
+                return True
+            sample = source.convert("RGB")
+            sample.thumbnail((160, 160))
+            stats = ImageStat.Stat(sample)
+            mean = stats.mean
+            deviation = stats.stddev
+            width, height = sample.size
+            luminance = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2]
+            # Near-white paper texture is often a source placeholder rather
+            # than artwork. Do not reject saturated flat-color art here.
+            if (
+                luminance >= 238
+                and max(deviation) <= 8.0
+                and max(mean) - min(mean) <= 5.0
+            ):
+                return True
+
+            # Some transparent masks are exported as a black frame around an
+            # almost-uniform white center. The outer border makes whole-image
+            # variance look high even though the crop contains no illustration.
+            inset_x = max(1, int(width * 0.18))
+            inset_y = max(1, int(height * 0.18))
+            center = sample.crop((inset_x, inset_y, width - inset_x, height - inset_y))
+            center_stats = ImageStat.Stat(center)
+            center_luminance = (
+                0.2126 * center_stats.mean[0]
+                + 0.7152 * center_stats.mean[1]
+                + 0.0722 * center_stats.mean[2]
+            )
+            pixels = sample.load()
+            ring = [
+                pixels[x, y]
+                for y in range(height)
+                for x in range(width)
+                if x < inset_x or x >= width - inset_x or y < inset_y or y >= height - inset_y
+            ]
+            if not ring:
+                return False
+            border_means = [sum(pixel[channel] for pixel in ring) / len(ring) for channel in range(3)]
+            border_luminance = (
+                0.2126 * border_means[0]
+                + 0.7152 * border_means[1]
+                + 0.0722 * border_means[2]
+            )
+            if (
+                center_luminance >= 238
+                and max(center_stats.stddev) <= 7.0
+                and border_luminance <= 225
+            ):
+                return True
+            return False
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return False
 
 def _try_normalize_image(raw: object) -> tuple[bytes, str, str] | None:
     if not isinstance(raw, (bytes, bytearray)) or not raw:
@@ -418,7 +638,10 @@ def extract_text_from_pdf(
             page_width=width,
         )
         ordered = _deduplicate_overlapping_text_elements(ordered)
-        ordered = _merge_adjacent_line_elements(ordered, page_width=width)
+        # Contents pages use deliberate row spacing and right-aligned page
+        # numbers. Do not merge those independent rows into prose paragraphs.
+        if not _is_toc_page_elements(ordered):
+            ordered = _merge_adjacent_line_elements(ordered, page_width=width)
         pages.append(
             ExtractedPage(
                 page_number=page_index + 1,
@@ -430,28 +653,224 @@ def extract_text_from_pdf(
         if progress_callback:
             progress_callback(page_index + 1, page_total, "Extracting text and layout")
 
+    _remove_repeated_page_matter(pages)
+    _remove_isolated_glyph_runs(pages)
     return pages
 
+
+
+_TOC_TRAILING_PAGE = re.compile(
+    r"^(?P<label>[^\d].{1,150}?)\s*(?:[.·…‧∙⋅]{2,}\s*)?(?P<page>\d{1,4})$"
+)
+_PAGE_NUMBER_ONLY = re.compile(
+    r"^(?:(?:page\s*)?\d{1,4}(?:\s+(?:of|/)\s*\d{1,4})?|[ivxlcdm]{1,8})$",
+    re.IGNORECASE,
+)
+
+
+def _line_text(spans: list[TextSpan]) -> str:
+    return "".join(span.text for span in spans).strip()
+
+
+def _toc_rows_in_elements(elements: list[DocumentElement]) -> int:
+    rows = 0
+    for element in elements:
+        if element.kind != "text":
+            continue
+        source_lines = element.line_spans or [element.spans]
+        for line in source_lines:
+            text = _line_text(line)
+            if _TOC_TRAILING_PAGE.match(text):
+                rows += 1
+    return rows
+
+
+def _is_toc_page_elements(elements: list[DocumentElement]) -> bool:
+    text_elements = [element for element in elements if element.kind == "text"]
+    text = " ".join(element.text for element in text_elements).casefold()
+    rows = _toc_rows_in_elements(text_elements)
+    has_contents_heading = bool(re.search(r"\b(?:table of )?contents\b", text))
+    if rows >= (2 if has_contents_heading else 4):
+        return True
+
+    # Some PDF exporters store the label and right-aligned page number as
+    # separate blocks, with no dot leaders in the extracted text.
+    right_edge = max((element.bbox[2] for element in text_elements), default=0.0)
+    number_items = [
+        element for element in text_elements
+        if re.fullmatch(r"\d{1,4}", element.text.strip())
+        and element.bbox[0] >= right_edge * 0.55
+    ]
+    labels = [
+        element for element in text_elements
+        if len(element.text.strip()) >= 3
+        and not re.fullmatch(r"\d{1,4}", element.text.strip())
+        and not _is_contents_label(element.text)
+    ]
+    aligned_pairs = 0
+    used_labels: set[int] = set()
+    for number in number_items:
+        number_mid = (number.bbox[1] + number.bbox[3]) / 2
+        candidates = []
+        for label in labels:
+            if id(label) in used_labels or label.bbox[2] > number.bbox[0] + 3:
+                continue
+            label_mid = (label.bbox[1] + label.bbox[3]) / 2
+            vertical_distance = abs(number_mid - label_mid)
+            allowed = max(7.0, (number.bbox[3] - number.bbox[1]) * 0.9)
+            if vertical_distance <= allowed:
+                candidates.append((vertical_distance, label))
+        if candidates:
+            _, best = min(candidates, key=lambda item: item[0])
+            used_labels.add(id(best))
+            aligned_pairs += 1
+    return has_contents_heading and aligned_pairs >= 2
+
+
+def _is_contents_label(value: str) -> bool:
+    return bool(re.fullmatch(r"\s*(?:table of )?contents\s*", value, re.IGNORECASE))
+
+
+def _remove_repeated_page_matter(pages: list[ExtractedPage]) -> None:
+    """Remove repeated running heads/footers and standalone printed page numbers.
+
+    Some books append a different printed page number to the same running-head
+    phrase on every page (for example, ``BOOK TITLE 18`` / ``BOOK TITLE 19``).
+    Exact-string matching misses those, so this pass also detects repeated
+    numberless bases in the page-edge bands.
+    """
+
+    occurrences: dict[str, set[int]] = {}
+    numbered_bases: dict[str, set[int]] = {}
+    trailing_number = re.compile(r"^(?P<base>.+?)[\s|·•—–-]+(?P<number>\d{1,4}|[ivxlcdm]{1,8})$", re.I)
+
+    for page in pages:
+        for element in page.elements:
+            if element.kind != "text" or not element.text:
+                continue
+            y0, y1 = element.bbox[1], element.bbox[3]
+            in_edge_band = y0 <= page.height * 0.10 or y1 >= page.height * 0.90
+            if not in_edge_band:
+                continue
+            normalized = _normalized_dedupe_text(element.text)
+            if 3 <= len(normalized) <= 110:
+                occurrences.setdefault(normalized, set()).add(page.page_number)
+            if len(normalized) <= 110:
+                match = trailing_number.match(normalized)
+                if match:
+                    base = _normalized_dedupe_text(match.group("base"))
+                    if len(base) >= 8:
+                        numbered_bases.setdefault(base, set()).add(page.page_number)
+
+    # Use a small fixed floor and cap the threshold for long books: a
+    # chapter-specific running head may only repeat on a subset of pages.
+    repeat_threshold = max(3, min(8, int(len(pages) * 0.03 + 0.999)))
+    repeated = {
+        value for value, page_numbers in occurrences.items()
+        if len(page_numbers) >= repeat_threshold
+    }
+    repeated_numbered_bases = {
+        value for value, page_numbers in numbered_bases.items()
+        if len(page_numbers) >= repeat_threshold
+    }
+
+    for page in pages:
+        kept: list[DocumentElement] = []
+        for element in page.elements:
+            if element.kind != "text" or element.heading_level is not None:
+                # Do not delete a true heading merely because the same words
+                # recur in a running head on later pages.
+                kept.append(element)
+                continue
+            text = element.text.strip()
+            near_edge = (
+                element.bbox[1] <= page.height * 0.12
+                or element.bbox[3] >= page.height * 0.88
+            )
+            normalized = _normalized_dedupe_text(text)
+            if near_edge and normalized in repeated:
+                continue
+            if near_edge and normalized:
+                match = trailing_number.match(normalized)
+                if match and _normalized_dedupe_text(match.group("base")) in repeated_numbered_bases:
+                    continue
+            if near_edge and _PAGE_NUMBER_ONLY.fullmatch(text):
+                continue
+            kept.append(element)
+        page.elements = kept
+
+
+def _remove_isolated_glyph_runs(pages: list[ExtractedPage]) -> None:
+    """Drop stacked single-letter display artifacts, not ordinary body initials."""
+
+    for page in pages:
+        glyphs = [
+            element for element in page.elements
+            if element.kind == "text"
+            and len(element.text.strip()) == 1
+            and element.text.strip().isalpha()
+            and element.text.strip().isupper()
+            and element.heading_level is not None
+        ]
+        if len(glyphs) < 7:
+            continue
+        # Decorative wordmarks are commonly stored as one positioned glyph per
+        # line. Require a compact horizontal cluster and substantial vertical run.
+        x_values = [element.bbox[0] for element in glyphs]
+        y_values = [element.bbox[1] for element in glyphs]
+        compact_x = max(x_values) - min(x_values) <= max(24.0, page.width * 0.06)
+        tall_run = max(element.bbox[3] for element in glyphs) - min(y_values) >= page.height * 0.12
+        if not (compact_x and tall_run):
+            continue
+
+        glyph_ids = {id(element) for element in glyphs}
+        has_line_content = False
+        for glyph in glyphs:
+            glyph_mid = (glyph.bbox[1] + glyph.bbox[3]) / 2
+            glyph_height = max(1.0, glyph.bbox[3] - glyph.bbox[1])
+            for neighbour in page.elements:
+                if id(neighbour) in glyph_ids or neighbour.kind != "text":
+                    continue
+                neighbour_mid = (neighbour.bbox[1] + neighbour.bbox[3]) / 2
+                same_visual_line = abs(neighbour_mid - glyph_mid) <= max(4.0, glyph_height * 0.65)
+                to_the_right = neighbour.bbox[0] >= glyph.bbox[2] - 2.0
+                if same_visual_line and to_the_right:
+                    has_line_content = True
+                    break
+            if has_line_content:
+                break
+        # A vertical run of A/B/C labels next to answer text is a real list,
+        # not decorative typography. Only drop isolated stacked glyphs.
+        if not has_line_content:
+            page.elements = [element for element in page.elements if id(element) not in glyph_ids]
 
 def extract_pdf_content(
     pdf_bytes: bytes,
     *,
     progress_callback: ProgressCallback | None = None,
 ) -> ExtractedDocument:
-    """Extract a PDF into in-memory text/image data and close its PDF handle."""
+    """Extract a PDF's text, outline, figures and front cover."""
 
     validate_pdf(pdf_bytes)
     cover_image_data: bytes | None = None
+    outline: list[tuple[int, str, int]] = []
     try:
         with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
-            # Google Play Books expects a front-cover image in submitted EPUBs.
-            # Rasterize only page 1 for the cover; the book body remains reflowable.
             try:
                 cover_image_data = _render_front_cover(document)
             except Exception:
-                # Cover recovery is non-fatal here; create_epub() can generate a
-                # simple typographic cover if the PDF page cannot be rendered.
                 cover_image_data = None
+
+            try:
+                for item in document.get_toc(simple=True):
+                    if len(item) >= 3:
+                        level, title, page_number = item[:3]
+                        title = _normalize_pdf_text(str(title)).strip()
+                        if title and isinstance(page_number, int) and 1 <= page_number <= document.page_count:
+                            outline.append((max(1, int(level)), title, page_number))
+            except Exception:
+                outline = []
+
             images = extract_images_from_pdf(document)
             pages = extract_text_from_pdf(
                 document,
@@ -468,13 +887,17 @@ def extract_pdf_content(
         warnings.append(
             "No selectable text was found. Enable OCR for scanned pages, or use a PDF with text."
         )
+    if not outline:
+        warnings.append(
+            "This PDF has no usable bookmarks; chapter navigation will be inferred from page headings."
+        )
     return ExtractedDocument(
         pages=pages,
         images=images.assets,
         cover_image_data=cover_image_data,
         warnings=warnings,
+        outline=outline,
     )
-
 
 def _render_front_cover(document: fitz.Document) -> bytes:
     """Render the first PDF page as a compact JPEG cover image."""
@@ -513,83 +936,307 @@ def detect_document_structure(
     *,
     max_pages_per_fallback_chapter: int = 12,
 ) -> list[ChapterPlan]:
-    """Create logical chapters from detected top-level headings or page ranges."""
+    """Create semantic chapters without treating every display heading as one.
 
+    PDF bookmarks are preferred. When bookmarks are absent, a chapter break is
+    accepted only when a top-level heading begins a substantive text section on
+    that page. Divider-only pages and contents pages are not chapter boundaries.
+    If evidence is weak, the document remains one chapter instead of being
+    fragmented into arbitrary page batches.
+    """
+
+    del max_pages_per_fallback_chapter  # Kept for backwards API compatibility.
+    pages_by_number = {page.page_number: page for page in document.pages}
     flat_elements = [element for page in document.pages for element in page.elements]
     if not flat_elements:
         return []
 
-    top_heading_positions = [
-        index
-        for index, element in enumerate(flat_elements)
-        if element.kind == "text" and element.heading_level == 1 and element.text
+    toc_pages = {
+        page.page_number for page in document.pages
+        if _is_toc_page_elements(page.elements)
+    }
+    divider_pages = _heading_only_pages(document.pages, toc_pages)
+
+    # A real PDF outline/bookmark is the most reliable source of chapter starts.
+    outline_entries = _usable_outline_entries(document.outline, len(document.pages))
+    if len(outline_entries) >= 2:
+        starts: list[tuple[int, str]] = []
+        for title, page_number in outline_entries:
+            candidates = [
+                index for index, element in enumerate(flat_elements)
+                if element.page_number >= page_number and element.kind == "text"
+            ]
+            if not candidates:
+                continue
+            position = candidates[0]
+            if starts and position <= starts[-1][0]:
+                continue
+            starts.append((position, title))
+        if len(starts) >= 2:
+            return _plans_from_starts(flat_elements, starts, divider_pages)
+
+    inferred_starts: list[tuple[int, str]] = []
+    for index, element in enumerate(flat_elements):
+        if element.kind != "text" or element.heading_level != 1 or not element.text:
+            continue
+        page = pages_by_number.get(element.page_number)
+        if page is None or page.page_number in toc_pages:
+            continue
+        if element.page_number in divider_pages:
+            continue
+        if element.bbox[1] > page.height * 0.48:
+            continue
+        heading_text = _normalize_pdf_text(element.text).strip(" .:–—")
+        if len(heading_text) < 4 or re.fullmatch(r"[\W_\d]+", heading_text):
+            continue
+        page_text = page.text.casefold()
+        if any(term in page_text for term in (
+            "all rights reserved", "copyright:", "not intended for the treatment",
+            "for information contact:",
+        )):
+            continue
+
+        # Must have actual paragraph content after the heading, not just a
+        # title, page number, running head, or another fragment of a display title.
+        body_after = [
+            item for item in page.elements
+            if item.kind == "text"
+            and item is not element
+            and item.bbox[1] >= element.bbox[1]
+            and item.heading_level is None
+            and len(item.text.strip()) >= 45
+        ]
+        if sum(len(item.text) for item in body_after) < 80:
+            continue
+
+        # A page can contain two large headings. Use the first qualifying
+        # heading on that page as its semantic section start.
+        if inferred_starts and flat_elements[inferred_starts[-1][0]].page_number == element.page_number:
+            continue
+        inferred_starts.append((index, heading_text))
+
+    if len(inferred_starts) >= 2:
+        enriched_starts: list[tuple[int, str]] = []
+        for position, title in inferred_starts:
+            page_number = flat_elements[position].page_number
+            title = _join_divider_title(
+                title,
+                document.pages,
+                divider_pages,
+                start_page=max(1, page_number - 3),
+                end_page=page_number - 1,
+            )
+            enriched_starts.append((position, title))
+        return _plans_from_starts(flat_elements, enriched_starts, divider_pages)
+
+    # Weak or absent chapter evidence: one continuous reading section is less
+    # damaging than artificial 12-page chapters and fragmented navigation.
+    cleaned = _remove_divider_headings(flat_elements, divider_pages)
+    text_elements = [item for item in cleaned if item.kind == "text" and item.text.strip()]
+    if not text_elements:
+        return []
+    first_heading = next(
+        (item.text.strip() for item in text_elements if item.heading_level == 1),
+        "Main text",
+    )
+    return [
+        ChapterPlan(
+            title=first_heading[:100] or "Main text",
+            elements=cleaned,
+            start_page=min(item.page_number for item in cleaned),
+            end_page=max(item.page_number for item in cleaned),
+        )
     ]
 
-    # Only trust heading-driven splitting when at least two likely chapter
-    # headings exist. One oversized cover/title alone is not a chapter system.
-    if len(top_heading_positions) >= 2:
-        plans: list[ChapterPlan] = []
-        boundaries = [0, *top_heading_positions, len(flat_elements)]
-        for part_index in range(len(boundaries) - 1):
-            start = boundaries[part_index]
-            end = boundaries[part_index + 1]
-            segment = flat_elements[start:end]
-            if not any(item.kind == "text" and item.text.strip() for item in segment):
+
+def _usable_outline_entries(
+    outline: list[tuple[int, str, int]],
+    page_count: int,
+) -> list[tuple[str, int]]:
+    if not outline:
+        return []
+    positive_levels = [item[0] for item in outline if item[0] > 0]
+    if not positive_levels:
+        return []
+    minimum_level = min(positive_levels)
+    output: list[tuple[str, int]] = []
+    seen_pages: set[int] = set()
+    for level, title, page_number in outline:
+        if level != minimum_level or not (1 <= page_number <= page_count):
+            continue
+        cleaned_title = _normalize_pdf_text(title).strip()
+        if not cleaned_title or page_number in seen_pages:
+            continue
+        output.append((cleaned_title[:120], page_number))
+        seen_pages.add(page_number)
+    return output
+
+
+def _heading_only_pages(
+    pages: list[ExtractedPage],
+    toc_pages: set[int],
+) -> set[int]:
+    divider_pages: set[int] = set()
+    for page in pages:
+        if page.page_number in toc_pages:
+            continue
+        text_items = [item for item in page.elements if item.kind == "text" and item.text.strip()]
+        if not text_items:
+            continue
+        long_body = [
+            item for item in text_items
+            if item.heading_level is None and len(item.text.strip()) >= 65
+        ]
+        if long_body:
+            continue
+        if all(item.heading_level is not None or len(item.text.strip()) < 45 for item in text_items):
+            if sum(len(item.text.strip()) for item in text_items) <= 180:
+                divider_pages.add(page.page_number)
+    return divider_pages
+
+
+def _remove_divider_headings(
+    elements: list[DocumentElement],
+    divider_pages: set[int],
+) -> list[DocumentElement]:
+    return [
+        element for element in elements
+        if not (
+            element.kind == "text"
+            and element.page_number in divider_pages
+            and element.heading_level is not None
+        )
+    ]
+
+
+def _join_divider_title(
+    title: str,
+    pages: list[ExtractedPage],
+    divider_pages: set[int],
+    *,
+    start_page: int,
+    end_page: int,
+) -> str:
+    # Only combine consecutive divider pages immediately before the heading.
+    # An earlier cover/title page separated by a contents/body page is unrelated.
+    selected: list[int] = []
+    for page_number in range(end_page, start_page - 1, -1):
+        if page_number not in divider_pages:
+            break
+        selected.append(page_number)
+    selected_set = set(selected)
+
+    fragments: list[str] = []
+    for page in pages:
+        if page.page_number not in selected_set:
+            continue
+        for element in page.elements:
+            if element.kind != "text" or element.heading_level is None:
                 continue
-            heading = next(
-                (
-                    item.text.strip()
-                    for item in segment
-                    if item.kind == "text" and item.heading_level == 1 and item.text.strip()
-                ),
-                "",
-            )
-            start_page = min(item.page_number for item in segment)
-            end_page = max(item.page_number for item in segment)
-            if heading:
-                title = heading[:100]
-            elif start == 0:
-                title = "Introduction"
-            else:
-                title = f"Pages {start_page}–{end_page}"
+            fragment = _normalize_pdf_text(element.text).strip(" .:–—")
+            if len(fragment) < 3 or re.fullmatch(r"[\W_\d]+", fragment):
+                continue
+            fragments.append(fragment)
+
+    # Divider titles are often split across page/line blocks. Join the pieces
+    # while removing overlapping words when the content page repeats the full
+    # title (e.g. divider pieces ``LEVEL 1`` + ``ADHERENCE`` followed by the
+    # body-page heading ``LEVEL 1: ADHERENCE``).
+    parts = [*fragments, title]
+    words: list[str] = []
+    for part in parts:
+        part_words = part.split()
+        normalized_part = [re.sub(r"[^\w]", "", word).casefold() for word in part_words]
+        normalized_words = [re.sub(r"[^\w]", "", word).casefold() for word in words]
+        max_overlap = min(len(words), len(part_words), 12)
+        overlap = 0
+        for size in range(max_overlap, 0, -1):
+            if normalized_words[-size:] == normalized_part[:size]:
+                overlap = size
+                break
+        words.extend(part_words[overlap:])
+
+    result = " ".join(words).strip()
+    if result:
+        normalize_words = lambda value: [
+            re.sub(r"[^\w]", "", word).casefold() for word in value.split()
+        ]
+        # Preserve the best-authored punctuation/capitalization from the full
+        # heading instead of returning a punctuation-stripped reconstruction.
+        if normalize_words(result) == normalize_words(title):
+            return title[:120]
+        return result[:120]
+    return title[:120]
+
+def _plans_from_starts(
+    flat_elements: list[DocumentElement],
+    starts: list[tuple[int, str]],
+    divider_pages: set[int],
+) -> list[ChapterPlan]:
+    """Slice the document at actual starts and keep preceding front matter separate."""
+
+    if not starts:
+        return []
+
+    # Collapse duplicate/non-increasing positions while retaining the earliest
+    # meaningful title. This can happen when malformed PDF bookmarks point to
+    # the same first text block on a page.
+    ordered_starts: list[tuple[int, str]] = []
+    for position, title in sorted(starts, key=lambda item: item[0]):
+        if position < 0 or position >= len(flat_elements):
+            continue
+        if ordered_starts and position == ordered_starts[-1][0]:
+            continue
+        if ordered_starts and position < ordered_starts[-1][0]:
+            continue
+        ordered_starts.append((position, title))
+    if not ordered_starts:
+        return []
+
+    plans: list[ChapterPlan] = []
+    first_position = ordered_starts[0][0]
+    if first_position > 0:
+        prelude = _remove_divider_headings(flat_elements[:first_position], divider_pages)
+        prelude_text = [
+            item for item in prelude
+            if item.kind == "text" and item.text.strip()
+        ]
+        # Preserve forewords, copyright pages, prefaces and a real contents
+        # page, but do not create an empty navigation chapter for decorative
+        # title pages that the divider filter already removed.
+        if sum(len(item.text.strip()) for item in prelude_text) >= 45:
+            prelude_pages = [item.page_number for item in prelude]
             plans.append(
                 ChapterPlan(
-                    title=title,
-                    elements=segment,
-                    start_page=start_page,
-                    end_page=end_page,
+                    title="Front matter",
+                    elements=prelude,
+                    start_page=min(prelude_pages),
+                    end_page=max(prelude_pages),
                 )
             )
-        return plans
 
-    plans = []
-    pages = document.pages
-    for start_index in range(0, len(pages), max_pages_per_fallback_chapter):
-        page_group = pages[start_index : start_index + max_pages_per_fallback_chapter]
-        group_elements = [element for page in page_group for element in page.elements]
-        if not any(item.kind == "text" and item.text.strip() for item in group_elements):
-            continue
-        first_heading = next(
-            (
-                element.text.strip()
-                for element in group_elements
-                if element.kind == "text" and element.heading_level in {1, 2} and element.text.strip()
-            ),
-            "",
+    for chapter_index, (position, title) in enumerate(ordered_starts):
+        next_position = (
+            ordered_starts[chapter_index + 1][0]
+            if chapter_index + 1 < len(ordered_starts)
+            else len(flat_elements)
         )
-        start_page = page_group[0].page_number
-        end_page = page_group[-1].page_number
-        title = first_heading[:100] if first_heading else f"Pages {start_page}–{end_page}"
+        segment = _remove_divider_headings(
+            flat_elements[position:next_position],
+            divider_pages,
+        )
+        if not any(item.kind == "text" and item.text.strip() for item in segment):
+            continue
+        pages = [item.page_number for item in segment]
         plans.append(
             ChapterPlan(
-                title=title,
-                elements=group_elements,
-                start_page=start_page,
-                end_page=end_page,
+                title=title[:120],
+                elements=segment,
+                start_page=min(pages),
+                end_page=max(pages),
             )
         )
     return plans
-
 
 def _normalize_image(raw: bytes) -> tuple[bytes, str, str]:
     """Validate and normalize an image to a widely supported EPUB format."""
@@ -621,7 +1268,7 @@ def _block_to_paragraphs(
     page_width: float,
     typical_font_size: float,
 ) -> list[DocumentElement]:
-    """Turn text lines into paragraphs without making one paragraph per line."""
+    """Turn PDF text lines into paragraphs, preserving line and span geometry."""
 
     lines = _deduplicate_raw_lines(block.get("lines", []))
     line_groups: list[list[dict]] = []
@@ -635,8 +1282,6 @@ def _block_to_paragraphs(
         line_height = max(1.0, y1 - y0)
         gap = (y0 - previous_bottom) if previous_bottom is not None else 0.0
         threshold = max(6.0, min(18.0, max(previous_height, line_height) * 0.75))
-        # Some PDFs put both columns into a single text block. A large jump in
-        # the line's x-origin signals a column transition, not a wrapped line.
         x_jump = (
             previous_x0 is not None
             and abs(x0 - previous_x0) > max(28.0, page_width * 0.08)
@@ -653,13 +1298,14 @@ def _block_to_paragraphs(
 
     results: list[DocumentElement] = []
     for group in line_groups:
-        group_spans: list[TextSpan] = []
-        group_bbox: list[tuple[float, float, float, float]] = []
         pending_line: list[TextSpan] = []
-        for line_index, line in enumerate(group):
-            line_spans: list[TextSpan] = []
+        source_lines: list[list[TextSpan]] = []
+        group_bbox: list[tuple[float, float, float, float]] = []
+
+        for line in group:
+            raw_line_spans: list[TextSpan] = []
             for raw_span in _deduplicate_raw_spans(line.get("spans", [])):
-                value = str(raw_span.get("text", ""))
+                value = _normalize_pdf_text(str(raw_span.get("text", "")))
                 if not value:
                     continue
                 flags = int(raw_span.get("flags", 0) or 0)
@@ -667,18 +1313,21 @@ def _block_to_paragraphs(
                 font_lower = font_name.lower()
                 bold = bool(flags & 16) or "bold" in font_lower or "black" in font_lower
                 italic = bool(flags & 2) or "italic" in font_lower or "oblique" in font_lower
-                line_spans.append(
+                raw_line_spans.append(
                     TextSpan(
                         text=value,
                         bold=bold,
                         italic=italic,
                         font_size=float(raw_span.get("size", 0.0) or 0.0),
                         font_name=font_name,
+                        bbox=_safe_bbox(raw_span.get("bbox"), 0.0, 0.0),
                     )
                 )
-            if not line_spans:
+            if not raw_line_spans:
                 continue
 
+            line_spans = _insert_layout_spaces(raw_line_spans)
+            source_lines.append(line_spans)
             if pending_line:
                 previous_text = "".join(span.text for span in pending_line)
                 next_text = "".join(span.text for span in line_spans)
@@ -690,6 +1339,7 @@ def _block_to_paragraphs(
                         italic=last.italic,
                         font_size=last.font_size,
                         font_name=last.font_name,
+                        bbox=last.bbox,
                     )
                 else:
                     pending_line.append(TextSpan(text=" "))
@@ -700,22 +1350,23 @@ def _block_to_paragraphs(
         text = "".join(span.text for span in group_spans).strip()
         if not text:
             continue
-        # Trim the paragraph edges while keeping emphasis and font metadata.
         group_spans = _trim_spans(group_spans)
         sizes = [span.font_size for span in group_spans if span.font_size > 0]
-        max_size = max(sizes, default=typical_font_size)
+        # The median is less sensitive than max() to one oversized icon or
+        # superscript and therefore creates fewer false heading classifications.
+        representative_size = statistics.median(sizes) if sizes else typical_font_size
         bold_chars = sum(len(span.text) for span in group_spans if span.bold)
         total_chars = max(1, sum(len(span.text) for span in group_spans))
         is_mostly_bold = bold_chars / total_chars >= 0.75
-        line_count = len(group)
+        line_count = len(source_lines)
 
         heading_level: int | None = None
-        if len(text) <= 160 and line_count <= 3:
-            if max_size >= typical_font_size * 1.55:
+        if len(text) <= 180 and line_count <= 3:
+            if representative_size >= typical_font_size * 1.55:
                 heading_level = 1
-            elif max_size >= typical_font_size * 1.28:
+            elif representative_size >= typical_font_size * 1.28:
                 heading_level = 2
-            elif is_mostly_bold and max_size >= typical_font_size * 1.08 and len(text) <= 110:
+            elif is_mostly_bold and representative_size >= typical_font_size * 1.08 and len(text) <= 110:
                 heading_level = 3
 
         bbox = _union_bbox(group_bbox) if group_bbox else _safe_bbox(block.get("bbox"), 0.0, 0.0)
@@ -726,17 +1377,51 @@ def _block_to_paragraphs(
                 page_number=page_number,
                 spans=group_spans,
                 heading_level=heading_level,
+                line_spans=source_lines,
             )
         )
 
     return results
 
 
+def _normalize_pdf_text(value: str) -> str:
+    """Normalize broken spaces, control characters and common PDF ligatures."""
+
+    value = unicodedata.normalize("NFKC", value)
+    value = value.replace("­", "")
+    value = value.replace(" ", " ")
+    value = re.sub(r"[​-‏‪-‮⁠﻿]", "", value)
+    value = "".join(char for char in value if char == "\n" or char == "\t" or unicodedata.category(char) != "Cc")
+    return value
+
+
+def _insert_layout_spaces(spans: list[TextSpan]) -> list[TextSpan]:
+    """Reinsert spaces lost when PDF words are stored as separate positioned runs."""
+
+    output: list[TextSpan] = []
+    for span in spans:
+        if output:
+            previous = output[-1]
+            previous_text = previous.text
+            if (
+                previous.bbox is not None
+                and span.bbox is not None
+                and previous_text
+                and span.text
+                and not previous_text[-1].isspace()
+                and not span.text[0].isspace()
+            ):
+                gap = span.bbox[0] - previous.bbox[2]
+                reference_size = max(previous.font_size, span.font_size, 1.0)
+                if gap > max(1.0, reference_size * 0.28):
+                    output.append(TextSpan(text=" "))
+        output.append(span)
+    return output
+
 def _normalized_dedupe_text(value: str) -> str:
     """Normalize text conservatively for duplicate-layer detection."""
 
-    normalized = unicodedata.normalize("NFKC", value)
-    normalized = normalized.replace("\u00ad", "")
+    normalized = _normalize_pdf_text(value)
     return re.sub(r"\s+", " ", normalized).strip().casefold()
 
 
@@ -927,9 +1612,18 @@ def _merge_adjacent_line_elements(
             previous_spans.append(TextSpan(text=" "))
         previous_spans.extend(current.spans)
         previous.spans = _trim_spans(_compact_spans(previous_spans))
+        previous.line_spans.extend(current.line_spans or [current.spans])
         previous.bbox = _union_bbox([previous.bbox, current.bbox])
 
     return merged
+
+
+def _has_leading_list_marker(text: str) -> bool:
+    value = _normalize_pdf_text(text).lstrip()
+    return bool(re.match(
+        r"^(?:[•▪◦‣⁃●○■□–—-]|(?:\}\s*){2,}|\d{1,3}[.)]|[A-Za-z][.)])(?:\s|$)",
+        value,
+    ))
 
 
 def _can_merge_lines(
@@ -945,7 +1639,7 @@ def _can_merge_lines(
         return False
     if not previous.text or not current.text:
         return False
-    if re.match(r"^\s*(?:[•▪◦*-]|(?:\}\s*){2,}|\d+[.)]|[A-Za-z][.)])\s+", current.text):
+    if _has_leading_list_marker(previous.text) or _has_leading_list_marker(current.text):
         return False
 
     alignment_tolerance = max(4.0, page_width * 0.01)
@@ -999,23 +1693,28 @@ def _union_bbox(boxes: Iterable[tuple[float, float, float, float]]) -> tuple[flo
 def _compact_spans(spans: list[TextSpan]) -> list[TextSpan]:
     compact: list[TextSpan] = []
     for span in spans:
-        if compact and (
-            compact[-1].bold,
-            compact[-1].italic,
-            compact[-1].font_name,
-        ) == (span.bold, span.italic, span.font_name):
+        can_join = bool(
+            compact
+            and span.text.strip()
+            and compact[-1].text.strip()
+            and (compact[-1].bold, compact[-1].italic, compact[-1].font_name)
+            == (span.bold, span.italic, span.font_name)
+        )
+        if can_join:
             last = compact[-1]
+            boxes = [box for box in (last.bbox, span.bbox) if box is not None]
+            combined_bbox = _union_bbox(boxes) if boxes else None
             compact[-1] = TextSpan(
                 text=last.text + span.text,
                 bold=last.bold,
                 italic=last.italic,
                 font_size=max(last.font_size, span.font_size),
                 font_name=last.font_name,
+                bbox=combined_bbox,
             )
         else:
             compact.append(span)
     return compact
-
 
 def _trim_spans(spans: list[TextSpan]) -> list[TextSpan]:
     trimmed = list(spans)
@@ -1027,11 +1726,11 @@ def _trim_spans(spans: list[TextSpan]) -> list[TextSpan]:
         first = trimmed[0]
         trimmed[0] = TextSpan(
             text=first.text.lstrip(), bold=first.bold, italic=first.italic,
-            font_size=first.font_size, font_name=first.font_name,
+            font_size=first.font_size, font_name=first.font_name, bbox=first.bbox,
         )
         last = trimmed[-1]
         trimmed[-1] = TextSpan(
             text=last.text.rstrip(), bold=last.bold, italic=last.italic,
-            font_size=last.font_size, font_name=last.font_name,
+            font_size=last.font_size, font_name=last.font_name, bbox=last.bbox,
         )
     return [span for span in trimmed if span.text]

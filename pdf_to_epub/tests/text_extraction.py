@@ -5,7 +5,13 @@ import io
 import fitz
 from PIL import Image
 
-from converter.pdf_extractor import DocumentElement, TextSpan, _merge_adjacent_line_elements, extract_pdf_content
+from converter.pdf_extractor import (
+    DocumentElement,
+    TextSpan,
+    _merge_adjacent_line_elements,
+    extract_images_from_pdf,
+    extract_pdf_content,
+)
 
 
 def make_text_pdf(page_count: int = 1, *, add_image: bool = False) -> bytes:
@@ -92,3 +98,43 @@ def test_adjacent_line_blocks_are_merged_into_one_paragraph() -> None:
     result = _merge_adjacent_line_elements([first, second], page_width=600)
     assert len(result) == 1
     assert result[0].text == "This paragraph continues on the next visual line."
+
+
+def test_overprinted_text_is_not_emitted_twice() -> None:
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    # Simulate a PDF with a visible text layer and an overprinted duplicate.
+    page.insert_text((60, 100), "This line should appear only once.", fontsize=12)
+    page.insert_text((60, 100), "This line should appear only once.", fontsize=12)
+    data = document.tobytes()
+    document.close()
+
+    extracted = extract_pdf_content(data)
+    assert extracted.text.count("This line should appear only once.") == 1
+
+
+def test_unreadable_image_block_uses_matching_image_xref(monkeypatch) -> None:
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (80, 50), "blue").save(image_buffer, format="PNG")
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_image(fitz.Rect(60, 260, 220, 360), stream=image_buffer.getvalue())
+
+    original_get_text = fitz.Page.get_text
+
+    def hide_inline_image_bytes(self, option="text", *args, **kwargs):
+        result = original_get_text(self, option, *args, **kwargs)
+        if option == "dict":
+            for block in result.get("blocks", []):
+                if block.get("type") == 1:
+                    block["image"] = b""
+                    block.pop("xref", None)
+        return result
+
+    monkeypatch.setattr(fitz.Page, "get_text", hide_inline_image_bytes)
+    extracted_images = extract_images_from_pdf(document)
+    document.close()
+
+    assert len(extracted_images.assets) == 1
+    assert extracted_images.elements_by_page[1][0].kind == "image"
+    assert not extracted_images.warnings

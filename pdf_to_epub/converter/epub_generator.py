@@ -514,7 +514,8 @@ def _render_chapter(plan: ChapterPlan, images: dict) -> str:
     list_items: list[str] = []
     list_kind: str | None = None
     toc_pages = _detect_toc_page_numbers(plan.elements)
-    if _is_contents_heading(plan.title):
+    is_contents_chapter = _is_contents_heading(plan.title)
+    if is_contents_chapter:
         toc_pages.update(element.page_number for element in plan.elements)
     paired_toc_rows, consumed_toc_elements = _render_paired_toc_rows(plan.elements, toc_pages)
     toc_heading_pages: set[int] = set()
@@ -561,8 +562,11 @@ def _render_chapter(plan: ChapterPlan, images: dict) -> str:
                 continue
             if _is_contents_heading(raw_text):
                 if element.page_number not in toc_heading_pages:
-                    fragments.append("<h2>Contents</h2>")
+                    heading_tag = "h1" if is_contents_chapter else "h2"
+                    fragments.append(f"<{heading_tag}>{_render_spans(element)}</{heading_tag}>")
                     toc_heading_pages.add(element.page_number)
+                    if is_contents_chapter:
+                        has_own_title = True
                 continue
             toc_rows = _render_toc_entries(element)
             if toc_rows:
@@ -883,10 +887,47 @@ def _toc_row(label_html: str, page_html: str) -> str:
 
 
 def _render_toc_entries(element: DocumentElement) -> list[str] | None:
-    """Render line-based TOC entries with non-wrapping page-number columns."""
+    """Render TOC rows, rejoining wrapped title lines before their page number.
 
-    lines = element.line_spans or [element.spans]
+    PDF contents pages often put the first half of a long entry on a line with
+    no dotted leaders, then place the remainder and page number on the next
+    line. Keeping each visual line as a separate row silently drops the title
+    prefix; this joins only adjacent lines with matching indentation and type.
+    """
+
+    if not element.line_spans:
+        text = _toc_line_text(element.spans)
+        matches = list(re.finditer(
+            r"(?P<label>.+?)[.·…‧∙⋅]{2,}\s*(?P<page>\d{1,4})(?=\s|$)",
+            text,
+        ))
+        rows = [
+            _toc_row(html.escape(match.group("label").strip()), html.escape(match.group("page")))
+            for match in matches if match.group("label").strip()
+        ]
+        return rows or None
+
+    lines = element.line_spans
     output: list[str] = []
+    pending_prefix: list[list[TextSpan]] = []
+
+    def line_metrics(spans: list[TextSpan]) -> tuple[float | None, float | None]:
+        boxes = [span.bbox for span in spans if span.bbox is not None]
+        x0 = min((box[0] for box in boxes), default=None)
+        sizes = [span.font_size for span in spans if span.font_size > 0]
+        size = statistics.median(sizes) if sizes else None
+        return x0, size
+
+    def render_prefix(lines_to_join: list[list[TextSpan]]) -> str:
+        rendered_parts: list[str] = []
+        for prefix_line in lines_to_join:
+            raw = "".join(span.text for span in prefix_line).rstrip()
+            if raw:
+                rendered_parts.append(
+                    _render_span_sequence_range(prefix_line, 0, len(raw)).strip()
+                )
+        return " ".join(part for part in rendered_parts if part)
+
     for line_spans in lines:
         line_text = _toc_line_text(line_spans)
         parsed = _parse_toc_line(line_spans)
@@ -897,23 +938,56 @@ def _render_toc_entries(element: DocumentElement) -> list[str] | None:
             if not label_text:
                 continue
             label_html = _render_span_sequence_range(line_spans, 0, len(label_text)).strip()
+            prefix_html = render_prefix(pending_prefix) if pending_prefix else ""
+            if prefix_html:
+                label_html = f"{prefix_html} {label_html}"
             page_html = _render_span_sequence_range(line_spans, page_start, page_end).strip()
             if not page_html:
                 page_html = html.escape(line_text[page_start:page_end])
             if label_html and page_html:
                 output.append(_toc_row(label_html, page_html))
+            pending_prefix.clear()
             continue
 
-        # Fallback for legacy models where multiple rows were flattened into a
-        # single TextSpan and original line boundaries are no longer available.
-        if not element.line_spans:
-            text = line_text
-            matches = list(re.finditer(r"(?P<label>.+?)[.·…‧∙⋅]{2,}\s*(?P<page>\d{1,4})(?=\s|$)", text))
-            for match in matches:
-                label = match.group("label").strip()
-                page = match.group("page")
-                if label:
-                    output.append(_toc_row(html.escape(label), html.escape(page)))
+        # This line has no page number/leader. Treat it as a wrapped title only
+        # when the following numbered line has matching indent and font size.
+        if not line_text.strip():
+            continue
+        if pending_prefix:
+            previous_x, previous_size = line_metrics(pending_prefix[-1])
+            current_x, current_size = line_metrics(line_spans)
+            same_indent = (
+                previous_x is None or current_x is None
+                or abs(previous_x - current_x) <= max(7.0, (previous_size or 10.0) * 0.6)
+            )
+            same_size = (
+                previous_size is None or current_size is None
+                or abs(previous_size - current_size) <= max(1.5, previous_size * 0.15)
+            )
+            # A sequence can wrap more than once, but only continue when its
+            # baseline progression remains like adjacent text lines.
+            previous_boxes = [span.bbox for span in pending_prefix[-1] if span.bbox]
+            current_boxes = [span.bbox for span in line_spans if span.bbox]
+            adjacent = True
+            if previous_boxes and current_boxes:
+                previous_bottom = max(box[3] for box in previous_boxes)
+                current_top = min(box[1] for box in current_boxes)
+                adjacent = -2.0 <= current_top - previous_bottom <= max(8.0, (current_size or 10.0) * 1.2)
+            if not (same_indent and same_size and adjacent):
+                # Preserve unexpected unnumbered TOC text instead of dropping it.
+                raw = "".join(span.text for span in pending_prefix[0]).strip()
+                if raw:
+                    output.append(f'<p class="toc-subentry">{html.escape(raw)}</p>')
+                pending_prefix.clear()
+        pending_prefix.append(line_spans)
+
+    # Preserve any trailing line fragments if the source has a genuinely
+    # incomplete TOC entry; do not silently discard extracted words.
+    for pending in pending_prefix:
+        raw = "".join(span.text for span in pending).strip()
+        if raw:
+            output.append(f'<p class="toc-subentry">{html.escape(raw)}</p>')
+
     return output or None
 
 def _xhtml_document(*, title: str, body: str) -> str:

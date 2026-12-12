@@ -6,6 +6,7 @@ import hashlib
 import io
 import re
 import statistics
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Literal
 
@@ -132,51 +133,48 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, str | int]:
 
 
 def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
-    """Extract images actually displayed on pages and deduplicate identical data.
+    """Extract displayed images, using XObjects or a cropped-render fallback.
 
-    The dictionary extraction API includes the image bytes and the image's page
-    bounding box. That lets the EPUB insert an image near its original location.
-    Unsupported image formats are normalized to PNG/JPEG with Pillow.
+    Some PDFs expose an image block without its encoded bytes (for example,
+    image masks or unusual inline objects). In that case, look up the image
+    XObject by its page rectangle. As a final fallback, rasterize only that
+    image block's rectangle. Unreadable-image warnings are grouped by page.
     """
 
     result = ImageExtraction()
     total_bytes = 0
+    unreadable_pages: set[int] = set()
 
     for page_index in range(document.page_count):
         page = document.load_page(page_index)
+        page_number = page_index + 1
         try:
             page_data = page.get_text("dict", sort=False)
-        except Exception as exc:
-            result.warnings.append(f"Page {page_index + 1}: image inspection failed ({exc}).")
+        except Exception:
+            # Text extraction is performed separately; an image inspection
+            # failure should not abort conversion of readable page text.
+            result.warnings.append(
+                f"Page {page_number}: image inspection failed; available text will still be converted."
+            )
             continue
 
-        for block_index, block in enumerate(page_data.get("blocks", [])):
+        for block in page_data.get("blocks", []):
             if block.get("type") != 1:
                 continue
 
-            image_data = block.get("image")
-            if not image_data:
-                xref = block.get("xref")
-                if xref:
-                    try:
-                        image_data = document.extract_image(int(xref)).get("image")
-                    except Exception:
-                        image_data = None
-            if not image_data:
-                result.warnings.append(f"Page {page_index + 1}: an embedded image could not be read.")
+            bbox = _safe_bbox(
+                block.get("bbox"), float(page.rect.width), float(page.rect.height)
+            )
+            normalized_image = _normalize_block_image(document, page, block, bbox)
+            if normalized_image is None:
+                unreadable_pages.add(page_number)
                 continue
 
-            image_data = bytes(image_data)
-            if len(image_data) > MAX_SINGLE_IMAGE_BYTES:
+            normalized, extension, media_type = normalized_image
+            if len(normalized) > MAX_SINGLE_IMAGE_BYTES:
                 result.warnings.append(
-                    f"Page {page_index + 1}: an image larger than 16 MB was skipped."
+                    f"Page {page_number}: an image larger than 16 MB was skipped."
                 )
-                continue
-
-            try:
-                normalized, extension, media_type = _normalize_image(image_data)
-            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
-                result.warnings.append(f"Page {page_index + 1}: an unsupported image was skipped ({exc}).")
                 continue
 
             digest = hashlib.sha256(normalized).hexdigest()[:16]
@@ -187,24 +185,112 @@ def extract_images_from_pdf(document: fitz.Document) -> ImageExtraction:
                         "Further images were skipped because the 64 MB image budget was reached."
                     )
                     continue
-                asset = ImageAsset(
+                result.assets[name] = ImageAsset(
                     name=name,
                     media_type=media_type,
                     data=normalized,
-                    page_number=page_index + 1,
+                    page_number=page_number,
                 )
-                result.assets[name] = asset
                 total_bytes += len(normalized)
-            result.elements_by_page.setdefault(page_index + 1, []).append(
-                DocumentElement(
-                    kind="image",
-                    bbox=_safe_bbox(block.get("bbox"), float(page.rect.width), float(page.rect.height)),
-                    page_number=page_index + 1,
-                    image_name=name,
-                )
+
+            image_element = DocumentElement(
+                kind="image",
+                bbox=bbox,
+                page_number=page_number,
+                image_name=name,
             )
+            existing = result.elements_by_page.setdefault(page_number, [])
+            if not any(
+                item.kind == "image"
+                and item.image_name == name
+                and _bbox_overlap_ratio(item.bbox, bbox) >= 0.90
+                for item in existing
+            ):
+                existing.append(image_element)
+
+    for page_number in sorted(unreadable_pages):
+        result.warnings.append(
+            f"Page {page_number}: one or more embedded images could not be decoded and were skipped."
+        )
 
     return result
+
+
+def _normalize_block_image(
+    document: fitz.Document,
+    page: fitz.Page,
+    block: dict,
+    bbox: tuple[float, float, float, float],
+) -> tuple[bytes, str, str] | None:
+    """Decode an image block, trying its bytes, matching XObjects, then rendering."""
+
+    direct_data = block.get("image")
+    direct = _try_normalize_image(direct_data) if direct_data else None
+    if direct is not None:
+        return direct
+
+    candidate_xrefs: list[int] = []
+    try:
+        block_xref = int(block.get("xref") or 0)
+        if block_xref > 0:
+            candidate_xrefs.append(block_xref)
+    except (TypeError, ValueError):
+        pass
+
+    # `get_text('dict')` does not always include an xref. Match image XObjects
+    # by their placement rectangle rather than guessing from image-list order.
+    try:
+        for image_info in page.get_images(full=True):
+            xref = int(image_info[0])
+            if xref <= 0 or xref in candidate_xrefs:
+                continue
+            try:
+                rectangles = page.get_image_rects(xref)
+            except Exception:
+                rectangles = []
+            if any(
+                _bbox_overlap_ratio(bbox, tuple(float(v) for v in rect)) >= 0.45
+                for rect in rectangles
+            ):
+                candidate_xrefs.append(xref)
+    except Exception:
+        pass
+
+    for xref in candidate_xrefs:
+        try:
+            extracted = document.extract_image(xref)
+            decoded = _try_normalize_image(extracted.get("image"))
+            if decoded is not None:
+                return decoded
+        except Exception:
+            continue
+
+    # Last-resort local fallback for unusual image encodings/masks. This only
+    # rasterizes the image's bounding rectangle, not the whole PDF page.
+    try:
+        rectangle = fitz.Rect(bbox) & page.rect
+        if rectangle.is_empty or rectangle.width <= 1 or rectangle.height <= 1:
+            return None
+        if rectangle.width * rectangle.height > 20_000_000:
+            return None
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(1.5, 1.5),
+            clip=rectangle,
+            colorspace=fitz.csRGB,
+            alpha=False,
+        )
+        return _try_normalize_image(pixmap.tobytes("png"))
+    except Exception:
+        return None
+
+
+def _try_normalize_image(raw: object) -> tuple[bytes, str, str] | None:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    try:
+        return _normalize_image(bytes(raw))
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def extract_text_from_pdf(
@@ -266,6 +352,7 @@ def extract_text_from_pdf(
             [item[0] for item in positioned],
             page_width=width,
         )
+        ordered = _deduplicate_overlapping_text_elements(ordered)
         ordered = _merge_adjacent_line_elements(ordered, page_width=width)
         pages.append(
             ExtractedPage(
@@ -425,7 +512,7 @@ def _block_to_paragraphs(
 ) -> list[DocumentElement]:
     """Turn text lines into paragraphs without making one paragraph per line."""
 
-    lines = block.get("lines", [])
+    lines = _deduplicate_raw_lines(block.get("lines", []))
     line_groups: list[list[dict]] = []
     previous_bottom: float | None = None
     previous_height = 0.0
@@ -460,7 +547,7 @@ def _block_to_paragraphs(
         pending_line: list[TextSpan] = []
         for line_index, line in enumerate(group):
             line_spans: list[TextSpan] = []
-            for raw_span in line.get("spans", []):
+            for raw_span in _deduplicate_raw_spans(line.get("spans", [])):
                 value = str(raw_span.get("text", ""))
                 if not value:
                     continue
@@ -532,6 +619,98 @@ def _block_to_paragraphs(
         )
 
     return results
+
+
+def _normalized_dedupe_text(value: str) -> str:
+    """Normalize text conservatively for duplicate-layer detection."""
+
+    normalized = unicodedata.normalize("NFKC", value)
+    normalized = normalized.replace("\u00ad", "")
+    return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+
+def _bbox_overlap_ratio(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> float:
+    """Return intersection divided by the smaller rectangle's area."""
+
+    x0 = max(first[0], second[0])
+    y0 = max(first[1], second[1])
+    x1 = min(first[2], second[2])
+    y1 = min(first[3], second[3])
+    intersection = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    smaller_area = min(first_area, second_area)
+    return intersection / smaller_area if smaller_area > 0 else 0.0
+
+
+def _deduplicate_raw_spans(spans: list[dict]) -> list[dict]:
+    """Remove identical overprinted spans at the same physical position."""
+
+    kept: list[dict] = []
+    by_text: dict[str, list[dict]] = {}
+    for span in spans:
+        text = str(span.get("text", ""))
+        key = _normalized_dedupe_text(text)
+        if key:
+            bbox = _safe_bbox(span.get("bbox"), 0.0, 0.0)
+            if any(
+                _bbox_overlap_ratio(bbox, _safe_bbox(old.get("bbox"), 0.0, 0.0)) >= 0.85
+                for old in by_text.get(key, [])
+            ):
+                continue
+            by_text.setdefault(key, []).append(span)
+        kept.append(span)
+    return kept
+
+
+def _deduplicate_raw_lines(lines: list[dict]) -> list[dict]:
+    """Remove duplicated PDF text lines when hidden text layers overlap."""
+
+    kept: list[dict] = []
+    by_text: dict[str, list[dict]] = {}
+    for line in lines:
+        text = "".join(str(span.get("text", "")) for span in _deduplicate_raw_spans(line.get("spans", [])))
+        key = _normalized_dedupe_text(text)
+        if key:
+            bbox = _safe_bbox(line.get("bbox"), 0.0, 0.0)
+            if any(
+                _bbox_overlap_ratio(bbox, _safe_bbox(old.get("bbox"), 0.0, 0.0)) >= 0.85
+                for old in by_text.get(key, [])
+            ):
+                continue
+            by_text.setdefault(key, []).append(line)
+        kept.append(line)
+    return kept
+
+
+def _deduplicate_overlapping_text_elements(
+    elements: list[DocumentElement],
+) -> list[DocumentElement]:
+    """Drop exact duplicate text blocks only when their boxes overlap heavily.
+
+    Identical phrases elsewhere on the same page are retained; this targets
+    duplicate/invisible PDF text layers rather than ordinary repeated wording.
+    """
+
+    kept: list[DocumentElement] = []
+    by_text: dict[str, list[DocumentElement]] = {}
+    for element in elements:
+        if element.kind != "text" or not element.text:
+            kept.append(element)
+            continue
+        key = _normalized_dedupe_text(element.text)
+        if key and any(
+            _bbox_overlap_ratio(element.bbox, previous.bbox) >= 0.85
+            for previous in by_text.get(key, [])
+        ):
+            continue
+        if key:
+            by_text.setdefault(key, []).append(element)
+        kept.append(element)
+    return kept
 
 
 def _order_in_reading_sequence(

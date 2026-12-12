@@ -6,8 +6,10 @@ import html
 import io
 import posixpath
 import re
+import statistics
 import uuid
 import zipfile
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
@@ -70,28 +72,38 @@ figcaption {
   color: #555;
   margin-top: 0.4em;
 }
-.toc-entry {
-  display: flex;
-  align-items: baseline;
-  gap: 0.28em;
+table.toc-table {
+  width: 100%;
+  table-layout: auto;
+  border-collapse: collapse;
   margin: 0 0 0.38em;
-  text-indent: 0;
   line-height: 1.35;
+  page-break-inside: avoid;
   break-inside: avoid;
 }
+.toc-entry td {
+  padding: 0;
+  vertical-align: baseline;
+  text-indent: 0;
+}
 .toc-label {
-  flex: 0 1 auto;
-  min-width: 0;
   overflow-wrap: anywhere;
+  word-break: normal;
 }
 .toc-leader {
-  flex: 1 1 1em;
-  min-width: 0.75em;
+  width: 100%;
+  min-width: 0.6em;
+  padding: 0 0.25em;
+}
+.toc-leader span {
+  display: block;
+  height: 0.8em;
   border-bottom: 1px dotted currentColor;
-  transform: translateY(-0.22em);
 }
 .toc-page {
-  flex: 0 0 auto;
+  width: 1%;
+  padding-left: 0.3em !important;
+  text-align: right;
   white-space: nowrap;
 }
 ul.pdf-list {
@@ -495,46 +507,87 @@ def _normalize_modified_metadata(epub_bytes: bytes) -> bytes:
 
 
 def _render_chapter(plan: ChapterPlan, images: dict) -> str:
+    """Render a semantic chapter, including resilient lists and contents rows."""
+
     fragments: list[str] = []
     has_own_title = False
     list_items: list[str] = []
+    list_kind: str | None = None
+    toc_pages = _detect_toc_page_numbers(plan.elements)
+    if _is_contents_heading(plan.title):
+        toc_pages.update(element.page_number for element in plan.elements)
+    paired_toc_rows, consumed_toc_elements = _render_paired_toc_rows(plan.elements, toc_pages)
+    toc_heading_pages: set[int] = set()
 
     def flush_list() -> None:
+        nonlocal list_kind
         if list_items:
-            fragments.append('<ul class="pdf-list">' + "".join(
-                f"<li>{item}</li>" for item in list_items
-            ) + "</ul>")
+            tag = "ol" if list_kind == "ordered" else "ul"
+            fragments.append(
+                f'<{tag} class="pdf-list">'
+                + "".join(f"<li>{item}</li>" for item in list_items)
+                + f"</{tag}>"
+            )
             list_items.clear()
+        list_kind = None
 
     for element in plan.elements:
-        if element.kind == "text":
-            span_text = "".join(span.text for span in element.spans)
-            marker = _leading_pdf_bullet_length(span_text)
-            if marker:
-                list_items.append(_render_span_range(element.spans, marker, len(span_text)).strip())
-                continue
-
-        flush_list()
-
         if element.kind == "image":
+            flush_list()
             if element.image_name not in images:
                 continue
             asset = images[element.image_name]
             src = f"images/{_safe_path_component(asset.name)}"
-            alt = f"Image from PDF page {element.page_number}"
+            alt = f"Illustration from PDF page {element.page_number}"
             fragments.append(
                 f'<figure><img src="{html.escape(src, quote=True)}" '
                 f'alt="{html.escape(alt, quote=True)}" /></figure>'
             )
             continue
 
-        text = _render_spans(element)
-        if not text:
+        raw_text = "".join(span.text for span in element.spans)
+        if not raw_text.strip():
             continue
 
-        toc_entries = _render_toc_entries(element)
-        if toc_entries:
-            fragments.extend(toc_entries)
+        # Contents pages need row-level parsing: PDF exports often put the page
+        # number in a separate right-aligned span or line, and must not become
+        # wrapped prose with the number orphaned underneath.
+        if element.page_number in toc_pages:
+            flush_list()
+            if id(element) in consumed_toc_elements:
+                continue
+            if id(element) in paired_toc_rows:
+                fragments.extend(paired_toc_rows[id(element)])
+                continue
+            if _is_contents_heading(raw_text):
+                if element.page_number not in toc_heading_pages:
+                    fragments.append("<h2>Contents</h2>")
+                    toc_heading_pages.add(element.page_number)
+                continue
+            toc_rows = _render_toc_entries(element)
+            if toc_rows:
+                fragments.extend(toc_rows)
+            else:
+                text = _render_spans(element)
+                if text and not re.fullmatch(r"\d{1,4}", html.unescape(re.sub(r"<.*?>", "", text)).strip()):
+                    fragments.append(f'<p class="toc-subentry">{text}</p>')
+            continue
+
+        marker = _leading_list_marker(raw_text)
+        if marker:
+            marker_length, detected_kind = marker
+            if list_kind and list_kind != detected_kind:
+                flush_list()
+            list_kind = detected_kind
+            item_html = _render_span_range(element.spans, marker_length, len(raw_text)).strip()
+            if item_html:
+                list_items.append(item_html)
+            continue
+
+        flush_list()
+
+        text = _render_spans(element)
+        if not text:
             continue
 
         if element.heading_level:
@@ -583,63 +636,285 @@ def _render_span_range(spans, start: int, end: int) -> str:
     return "".join(rendered)
 
 
-_PDF_BULLET_PREFIX = re.compile(r"^\s*(?:\}\s*){2,}")
-_TOC_LEADER = re.compile(r"[.·…]{3,}\s*\d{1,4}(?=\s|$)")
+_LIST_MARKER = re.compile(
+    r"^[\s\u200b-\u200f]*(?P<marker>(?:\}[\s\u200b-\u200f]*?){2,}|[•▪◦‣⁃●○■□*-]|\d{1,3}[.)]|[A-Za-z][.)])"
+    r"(?:[\s\u00a0\u2000-\u200f\u202f\u205f\u3000]+|$)"
+)
+_TOC_ROW = re.compile(
+    r"^(?P<label>.*?)(?:[.·…‧∙⋅]{2,}\s*|\s{1,})(?P<page>\d{1,4})$"
+)
+
+
+def _clean_extracted_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value)
+    value = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]", "", value)
+    value = value.replace("\u00a0", " ")
+    return value
+
+
+def _leading_list_marker(text: str) -> tuple[int, str] | None:
+    """Recognize list markers and return their offset in the original text.
+
+    Match against the raw string rather than its normalized copy: the returned
+    character offset is applied to the original styled PDF spans, so removing
+    zero-width characters before matching would shift the formatting boundary.
+    """
+
+    match = _LIST_MARKER.match(text)
+    if not match:
+        return None
+    marker = match.group("marker")
+    kind = "ordered" if re.fullmatch(r"(?:\d{1,3}[.)]|[A-Za-z][.)])", marker.strip()) else "unordered"
+    return match.end(), kind
 
 
 def _leading_pdf_bullet_length(text: str) -> int:
-    """Return the length of the PDF's mis-decoded double-brace bullet marker."""
+    """Backward-compatible helper used by older callers/tests."""
 
-    match = _PDF_BULLET_PREFIX.match(text)
-    return match.end() if match else 0
+    marker = _leading_list_marker(text)
+    if marker and marker[1] == "unordered":
+        return marker[0]
+    return 0
+
+
+def _is_contents_heading(text: str) -> bool:
+    return bool(re.fullmatch(r"\s*(?:table of )?contents\s*", _clean_extracted_text(text), re.IGNORECASE))
+
+
+def _toc_line_text(spans) -> str:
+    return _clean_extracted_text("".join(span.text for span in spans)).strip()
+
+
+def _parse_toc_line(spans) -> tuple[int, int] | None:
+    text = _toc_line_text(spans)
+    match = _TOC_ROW.match(text)
+    if not match:
+        # A page number may touch the final title word in badly encoded PDFs.
+        # Only accept this when geometry shows a right-aligned separate span.
+        if len(spans) >= 2:
+            last = spans[-1]
+            if re.fullmatch(r"\d{1,4}", last.text.strip()) and last.bbox is not None:
+                previous_boxes = [span.bbox for span in spans[:-1] if span.bbox is not None]
+                if previous_boxes:
+                    previous_right = max(box[2] for box in previous_boxes)
+                    gap = last.bbox[0] - previous_right
+                    if gap >= max(3.0, last.font_size * 0.3):
+                        return len(text) - len(last.text), len(text)
+        return None
+    label = match.group("label").rstrip(" .·…‧∙⋅")
+    if len(label.strip()) < 2:
+        return None
+    page_start = match.start("page")
+    return page_start, len(text)
+
+
+def _detect_toc_page_numbers(elements: list[DocumentElement]) -> set[int]:
+    by_page: dict[int, list[DocumentElement]] = {}
+    for element in elements:
+        if element.kind == "text":
+            by_page.setdefault(element.page_number, []).append(element)
+    toc_pages: set[int] = set()
+    for page_number, page_elements in by_page.items():
+        has_contents_heading = any(_is_contents_heading(element.text) for element in page_elements)
+        row_count = sum(
+            1
+            for element in page_elements
+            for line in (element.line_spans or [element.spans])
+            if _parse_toc_line(line) is not None
+        )
+        paired_count = _count_paired_toc_rows(page_elements)
+        if row_count >= (2 if has_contents_heading else 4) or (
+            has_contents_heading and (row_count >= 2 or paired_count >= 2)
+        ):
+            toc_pages.add(page_number)
+    return toc_pages
+
+
+def _count_paired_toc_rows(elements: list[DocumentElement]) -> int:
+    text_elements = [element for element in elements if element.kind == "text"]
+    right_edge = max((element.bbox[2] for element in text_elements), default=0.0)
+    number_elements = [
+        element for element in text_elements
+        if re.fullmatch(r"\d{1,4}", element.text.strip())
+        and element.bbox[0] >= right_edge * 0.55
+    ]
+    labels = [
+        element for element in text_elements
+        if len(element.text.strip()) >= 3
+        and not re.fullmatch(r"\d{1,4}", element.text.strip())
+        and not _is_contents_heading(element.text)
+    ]
+    used_labels: set[int] = set()
+    count = 0
+    for number in number_elements:
+        number_mid = (number.bbox[1] + number.bbox[3]) / 2
+        options = []
+        for label in labels:
+            if id(label) in used_labels or label.bbox[2] > number.bbox[0] + 3:
+                continue
+            label_mid = (label.bbox[1] + label.bbox[3]) / 2
+            distance = abs(number_mid - label_mid)
+            tolerance = max(7.0, (number.bbox[3] - number.bbox[1]) * 0.9)
+            if distance <= tolerance:
+                options.append((distance, label))
+        if options:
+            _, label = min(options, key=lambda item: item[0])
+            used_labels.add(id(label))
+            count += 1
+    return count
+
+
+def _render_paired_toc_rows(
+    elements: list[DocumentElement],
+    toc_pages: set[int],
+) -> tuple[dict[int, list[str]], set[int]]:
+    """Pair right-aligned page numbers with one- or multi-line TOC labels.
+
+    PDF contents pages sometimes store each wrapped title line as a separate
+    text block and the page number alongside only the final line. Pull adjacent
+    lines back into one label cell so the title is not left behind as stray text.
+    """
+
+    rendered: dict[int, list[str]] = {}
+    consumed: set[int] = set()
+    by_page: dict[int, list[DocumentElement]] = {}
+    for element in elements:
+        if element.kind == "text" and element.page_number in toc_pages:
+            by_page.setdefault(element.page_number, []).append(element)
+
+    for page_elements in by_page.values():
+        right_edge = max((element.bbox[2] for element in page_elements), default=0.0)
+        number_elements = sorted(
+            (
+                element for element in page_elements
+                if re.fullmatch(r"\d{1,4}", element.text.strip())
+                and element.bbox[0] >= right_edge * 0.55
+            ),
+            key=lambda element: (element.bbox[1], element.bbox[0]),
+        )
+        labels = [
+            element for element in page_elements
+            if len(element.text.strip()) >= 3
+            and not re.fullmatch(r"\d{1,4}", element.text.strip())
+            and not _is_contents_heading(element.text)
+        ]
+        used_labels: set[int] = set()
+        for number in number_elements:
+            number_mid = (number.bbox[1] + number.bbox[3]) / 2
+            options = []
+            for label in labels:
+                if id(label) in used_labels or label.bbox[2] > number.bbox[0] + 3:
+                    continue
+                label_mid = (label.bbox[1] + label.bbox[3]) / 2
+                distance = abs(number_mid - label_mid)
+                tolerance = max(7.0, (number.bbox[3] - number.bbox[1]) * 0.9)
+                if distance <= tolerance:
+                    options.append((distance, label))
+            if not options:
+                continue
+
+            _, last_line = min(options, key=lambda item: item[0])
+            row_lines = [last_line]
+            current = last_line
+            current_sizes = [span.font_size for span in current.spans if span.font_size > 0]
+            reference_size = max(current_sizes) if current_sizes else 10.0
+
+            # Walk upward through immediately adjacent, similarly indented lines.
+            # Labels already paired with an earlier page number cannot be pulled
+            # into the current row.
+            while True:
+                previous_options: list[tuple[float, DocumentElement]] = []
+                for candidate in labels:
+                    if id(candidate) in used_labels or candidate in row_lines:
+                        continue
+                    gap = current.bbox[1] - candidate.bbox[3]
+                    if gap < -2.0 or gap > max(3.5, reference_size * 0.28):
+                        continue
+                    if abs(candidate.bbox[0] - current.bbox[0]) > max(7.0, reference_size * 0.6):
+                        continue
+                    candidate_sizes = [span.font_size for span in candidate.spans if span.font_size > 0]
+                    if candidate_sizes and abs(statistics.median(candidate_sizes) - reference_size) > max(1.5, reference_size * 0.18):
+                        continue
+                    if candidate.bbox[1] >= current.bbox[1]:
+                        continue
+                    previous_options.append((gap, candidate))
+                if not previous_options:
+                    break
+                _, previous_line = min(previous_options, key=lambda item: item[0])
+                row_lines.insert(0, previous_line)
+                current = previous_line
+
+            label_parts = []
+            for line in row_lines:
+                raw_label = "".join(span.text for span in line.spans)
+                trimmed_label = raw_label.rstrip(" .·…‧∙⋅")
+                label_parts.append(
+                    _render_span_range(line.spans, 0, len(trimmed_label)).strip()
+                )
+            label_html = " ".join(part for part in label_parts if part)
+            number_html = _render_spans(number)
+            if not label_html or not number_html:
+                continue
+
+            # Place the row at the first line in the visual sequence. The later
+            # wrapped lines and the page-number block are consumed, so they do
+            # not reappear as isolated paragraphs.
+            row_anchor = row_lines[0]
+            rendered.setdefault(id(row_anchor), []).append(_toc_row(label_html, number_html))
+            used_labels.update(id(line) for line in row_lines)
+            consumed.add(id(number))
+            consumed.update(id(line) for line in row_lines[1:])
+    return rendered, consumed
+
+def _render_span_sequence_range(spans, start: int, end: int) -> str:
+    return _render_span_range(spans, start, end)
+
+
+def _toc_row(label_html: str, page_html: str) -> str:
+    """Use a real table row so the label wraps while its page stays in a column."""
+
+    return (
+        '<table class="toc-table"><tbody><tr class="toc-entry">'
+        f'<td class="toc-label">{label_html}</td>'
+        '<td class="toc-leader" aria-hidden="true"><span></span></td>'
+        f'<td class="toc-page">{page_html}</td>'
+        '</tr></tbody></table>'
+    )
 
 
 def _render_toc_entries(element: DocumentElement) -> list[str] | None:
-    """Render dotted-leader TOC text as responsive label/leader/page rows.
+    """Render line-based TOC entries with non-wrapping page-number columns."""
 
-    PyMuPDF often merges multiple visually separate TOC rows into one text
-    block. Split at each dotted leader followed by a page number, while slicing
-    the original spans so bold/italic formatting is retained.
-    """
-
-    text = "".join(span.text for span in element.spans)
-    leading = len(text) - len(text.lstrip())
-    trailing = len(text.rstrip())
-    text = text[leading:trailing]
-    matches = list(_TOC_LEADER.finditer(text))
-    if not matches:
-        return None
-
-    entries: list[str] = []
-    cursor = 0
-    for match in matches:
-        label_start = leading + cursor
-        label_end = leading + match.start()
-        while label_start < label_end and text[label_start].isspace():
-            label_start += 1
-        while label_end > label_start and text[label_end - 1].isspace():
-            label_end -= 1
-        page_match = re.search(r"\d{1,4}\s*$", match.group())
-        if label_start >= label_end or page_match is None:
-            cursor = match.end()
+    lines = element.line_spans or [element.spans]
+    output: list[str] = []
+    for line_spans in lines:
+        line_text = _toc_line_text(line_spans)
+        parsed = _parse_toc_line(line_spans)
+        leader_groups = len(re.findall(r"[.·…‧∙⋅]{2,}", line_text))
+        if parsed is not None and leader_groups <= 1:
+            page_start, page_end = parsed
+            label_text = line_text[:page_start].rstrip(" .·…‧∙⋅")
+            if not label_text:
+                continue
+            label_html = _render_span_sequence_range(line_spans, 0, len(label_text)).strip()
+            page_html = _render_span_sequence_range(line_spans, page_start, page_end).strip()
+            if not page_html:
+                page_html = html.escape(line_text[page_start:page_end])
+            if label_html and page_html:
+                output.append(_toc_row(label_html, page_html))
             continue
 
-        page_start = leading + match.start() + page_match.start()
-        page_end = leading + match.end()
-        label_html = _render_span_range(element.spans, label_start, label_end).strip()
-        page_html = _render_span_range(element.spans, page_start, page_end).strip()
-        if label_html and page_html:
-            entries.append(
-                '<p class="toc-entry">'
-                f'<span class="toc-label">{label_html}</span>'
-                '<span class="toc-leader" aria-hidden="true"></span>'
-                f'<span class="toc-page">{page_html}</span>'
-                '</p>'
-            )
-        cursor = match.end()
-
-    return entries or None
-
+        # Fallback for legacy models where multiple rows were flattened into a
+        # single TextSpan and original line boundaries are no longer available.
+        if not element.line_spans:
+            text = line_text
+            matches = list(re.finditer(r"(?P<label>.+?)[.·…‧∙⋅]{2,}\s*(?P<page>\d{1,4})(?=\s|$)", text))
+            for match in matches:
+                label = match.group("label").strip()
+                page = match.group("page")
+                if label:
+                    output.append(_toc_row(html.escape(label), html.escape(page)))
+    return output or None
 
 def _xhtml_document(*, title: str, body: str) -> str:
     return (

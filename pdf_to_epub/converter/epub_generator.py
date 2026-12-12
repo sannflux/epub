@@ -109,6 +109,11 @@ def create_epub(
     )
     book.add_metadata(None, "meta", _epub_timestamp(), {"property": "dcterms:modified"})
 
+    # Add a real EPUB 3 cover-image resource and a cover XHTML page. Google Play
+    # Books requires the EPUB to contain a front-cover image.
+    cover_data = document.cover_image_data or _make_fallback_cover(clean_title, clean_author)
+    book.set_cover("cover.jpg", cover_data, create_page=True)
+
     stylesheet = epub.EpubItem(
         uid="book-style",
         file_name="book.css",
@@ -147,7 +152,10 @@ def create_epub(
         chapters.append(chapter)
 
     book.toc = tuple(chapters)
-    book.spine = ["nav", *chapters]
+    # EbookLib's EPUB 3 writer emits a spine toc="ncx" attribute even when no
+    # EpubNcx item exists. Include the NCX resource so that reference resolves.
+    book.add_item(epub.EpubNcx())
+    book.spine = ["cover", "nav", *chapters]
     book.add_item(epub.EpubNav())
 
     output = io.BytesIO()
@@ -168,6 +176,57 @@ def create_epub(
         raise RuntimeError("EPUB generation returned an empty file.")
     validate_epub(epub_bytes)
     return epub_bytes
+
+
+def _make_fallback_cover(title: str, author: str) -> bytes:
+    """Create a simple JPEG cover if the source PDF page could not be rendered."""
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    canvas = Image.new("RGB", (1200, 1600), "white")
+    draw = ImageDraw.Draw(canvas)
+    try:
+        title_font = ImageFont.truetype("DejaVuSans.ttf", 66)
+        author_font = ImageFont.truetype("DejaVuSans.ttf", 38)
+    except OSError:
+        title_font = ImageFont.load_default()
+        author_font = ImageFont.load_default()
+
+    def wrap(text: str, font, max_width: int) -> list[str]:
+        words = text.split() or ["Untitled"]
+        lines: list[str] = []
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_width:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+        return lines[:8]
+
+    title_lines = wrap(title, title_font, 960)
+    line_heights = [draw.textbbox((0, 0), line, font=title_font)[3] for line in title_lines]
+    total_height = sum(line_heights) + max(0, len(title_lines) - 1) * 24
+    y = max(250, (1600 - total_height) // 2 - 80)
+    for line, height in zip(title_lines, line_heights):
+        width = draw.textbbox((0, 0), line, font=title_font)[2]
+        draw.text(((1200 - width) // 2, y), line, fill="#20242b", font=title_font)
+        y += height + 24
+
+    if author:
+        author_lines = wrap(author, author_font, 900)
+        y = min(1390, y + 100)
+        for line in author_lines:
+            width = draw.textbbox((0, 0), line, font=author_font)[2]
+            draw.text(((1200 - width) // 2, y), line, fill="#626a73", font=author_font)
+            y += draw.textbbox((0, 0), line, font=author_font)[3] + 12
+
+    output = io.BytesIO()
+    canvas.save(output, format="JPEG", quality=88, optimize=True)
+    return output.getvalue()
 
 
 def validate_epub(epub_bytes: bytes) -> None:
@@ -215,7 +274,9 @@ def validate_epub(epub_bytes: bytes) -> None:
                 raise EPUBValidationError("The EPUB unique identifier metadata is missing.")
 
             manifest: dict[str, str] = {}
+            manifest_types: dict[str, str] = {}
             nav_items: list[str] = []
+            cover_items: list[str] = []
             for item in package.findall(".//opf:manifest/opf:item", namespace):
                 item_id = item.attrib.get("id", "")
                 href = item.attrib.get("href", "")
@@ -225,9 +286,15 @@ def validate_epub(epub_bytes: bytes) -> None:
                 if resolved not in names:
                     raise EPUBValidationError(f"An EPUB manifest resource is missing: {resolved}")
                 manifest[item_id] = resolved
-                if "nav" in item.attrib.get("properties", "").split():
+                manifest_types[item_id] = item.attrib.get("media-type", "")
+                properties = item.attrib.get("properties", "").split()
+                if "nav" in properties:
                     nav_items.append(resolved)
+                if "cover-image" in properties:
+                    cover_items.append(resolved)
 
+            if not cover_items:
+                raise EPUBValidationError("The EPUB is missing its required front-cover image.")
             if not nav_items:
                 raise EPUBValidationError("The EPUB 3 navigation document is missing from the manifest.")
             nav_root = ET.fromstring(archive.read(nav_items[0]))
@@ -243,6 +310,9 @@ def validate_epub(epub_bytes: bytes) -> None:
             spine = package.find(".//opf:spine", namespace)
             if spine is None:
                 raise EPUBValidationError("The EPUB spine is missing.")
+            toc_id = spine.attrib.get("toc")
+            if toc_id and (toc_id not in manifest or manifest_types.get(toc_id) != "application/x-dtbncx+xml"):
+                raise EPUBValidationError("The EPUB spine references a missing or invalid NCX table of contents.")
             spine_ids = [item.attrib.get("idref", "") for item in spine.findall("opf:itemref", namespace)]
             if not spine_ids:
                 raise EPUBValidationError("The EPUB spine contains no reading content.")
